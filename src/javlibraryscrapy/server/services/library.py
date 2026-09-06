@@ -91,14 +91,22 @@ def normalize_path_for_compare(p: str) -> str:
 
 
 def load_movies(data_path: Path) -> List[Dict[str, str]]:
-    """从 JSON 或 CSV 加载影片列表，按 code 去重（保留首次出现的顺序）。"""
+    """从 JSON 或 CSV 加载影片列表，按 code 去重（保留首次出现的顺序）。
+
+    容错：数据文件不存在时（旧版本 ``raise FileNotFoundError`` 会让进程退出）
+    返回空 list + warn —— 让服务在 NAS 断开 / 路径未挂载 等场景下能用降级
+    模式启动，前端展示"无影片"而不是完全连不上。
+    """
     if not data_path.exists():
         alt = data_path.with_suffix(".csv" if data_path.suffix == ".json" else ".json")
         if alt.exists():
             logger.warning(f"{data_path.name} 不存在，改用 {alt.name}")
             data_path = alt
         else:
-            raise FileNotFoundError(f"未找到数据文件：{data_path}")
+            logger.warning(
+                f"未找到数据文件（降级启动，wanted 列表将为空）：{data_path}"
+            )
+            return []
 
     if data_path.suffix.lower() == ".csv":
         with open(data_path, "r", encoding="utf-8", newline="") as f:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import logging
 import os
-import sys
 import threading
 import warnings
 import webbrowser
@@ -113,15 +112,28 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 
 def _validate_library_root(p: Optional[str]) -> Optional[Path]:
+    """校验 LIBRARY_ROOT 路径，失败不 fatal —— 让服务在 NAS 断开等场景
+    仍能用降级模式启动。
+
+    历史：早期版本 ``sys.exit(1)`` 直接终止进程，NAS SMB 共享偶发掉线时
+    会导致服务完全无法启动（前端什么都看不到）。
+    现在的行为：路径不存在 / 不是目录 → warn + return None。
+    create_app 收到 None → 跳过 library scanner 初始化，本地库功能禁用；
+    wanted / 极空间 / 添加车牌 等其他功能照常工作。
+    """
     if not p:
         return None
     root = Path(p).resolve()
     if not root.exists():
-        logger.error(f"LIBRARY_ROOT 不存在：{root}")
-        sys.exit(1)
+        logger.warning(
+            f"LIBRARY_ROOT 不存在，降级启动（本地库功能禁用）：{root}"
+        )
+        return None
     if not root.is_dir():
-        logger.error(f"LIBRARY_ROOT 不是目录：{root}")
-        sys.exit(1)
+        logger.warning(
+            f"LIBRARY_ROOT 不是目录，降级启动（本地库功能禁用）：{root}"
+        )
+        return None
     return root
 
 
