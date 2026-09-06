@@ -243,6 +243,55 @@ def create_app(
 
     threading.Thread(target=_prewarm, daemon=True, name="sample-cache-prewarm").start()
 
+    # wanted JSON 文件可用性 watchdog：NAS SMB 共享断开时服务能降级启动，
+    # 但 wanted 列表为空；NAS 恢复后必须有人触发 reload 才能恢复数据。
+    # 早期版本需要用户手动 POST /api/wanted/reload，这里加个后台 watchdog
+    # 自动检测：
+    #   - 文件从无到有（NAS 断开→恢复）→ 自动 reload
+    #   - 文件 mtime 变化（外部脚本修改）→ 自动 reload
+    #   - 文件从有到无（NAS 又断开）→ 自动 reload（清空 + 走降级路径）
+    #
+    # 不做本地库 rescan（用户在 PR #25 跟进中说"只用检测 json 文件是否存在"，
+    # 不动 library_root 扫描——扫描很重，频繁跑可能给 NAS 加压）。
+    def _watch_wanted_file() -> None:
+        import time as _t
+        poll_sec = 30
+        prev_existed: Optional[bool] = None
+        prev_mtime: Optional[float] = None
+        while True:
+            try:
+                path = wanted.data_path
+                exists = path.exists()
+                mtime = path.stat().st_mtime if exists else None
+                if prev_existed is None:
+                    # 首次轮询不触发 reload（启动期 + prewarm 已经处理过空集情况）
+                    prev_existed, prev_mtime = exists, mtime
+                elif exists != prev_existed:
+                    # 可用性变化（NAS 恢复 / NAS 又断开）
+                    state_msg = "恢复" if exists else "断开"
+                    logger.info(
+                        f"wanted JSON 文件 {state_msg}（"
+                        f"{'存在' if exists else '不可达'}），自动 reload"
+                    )
+                    wanted.reload()
+                    prev_existed, prev_mtime = exists, mtime
+                elif exists and mtime != prev_mtime:
+                    # mtime 变化（外部脚本写了新数据 / Most Wanted 刷新写盘）
+                    logger.info(
+                        f"wanted JSON mtime 变化（{prev_mtime} → {mtime}），自动 reload"
+                    )
+                    wanted.reload()
+                    prev_mtime = mtime
+            except Exception:  # noqa: BLE001
+                logger.exception("wanted JSON watchdog 异常")
+            _t.sleep(poll_sec)
+
+    threading.Thread(
+        target=_watch_wanted_file,
+        daemon=True,
+        name="wanted-file-watchdog",
+    ).start()
+
     app = FastAPI(
         title="JAV Gallery",
         version="2.0",
