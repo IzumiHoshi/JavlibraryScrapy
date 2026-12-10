@@ -23,8 +23,11 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
+import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -206,24 +209,47 @@ def _collect_videos(src: Path) -> List[Path]:
 
 _MIN_VIDEO_BYTES = 100 * 1024 * 1024  # 100 MB
 
+# 「未下完」判定所需的最小体积变化观察窗口。若文件在窗口内仍在增长，视为下载中。
+_STABILITY_WINDOW_SEC = 2.0
+_STABILITY_MAX_WAIT_SEC = 30.0
+
 # 高置信度广告特征（命中即判为推广物料）
-_PROMO_NAME_RE = re.compile(
+#
+# 注意：只保留**广告专用**词组。像「女神」「主播」「直播」这类词在正常影片
+# 标题里也常见（例如「女神」出现在片名里），单独命中会误杀真片，所以它们必须
+# 和广告上下文词一起出现才算数 —— 见 _is_promo_name 的 strong/weak 判定。
+_PROMO_NAME_STRONG_RE = re.compile(
     r"★"                                   # ★…★ 包裹的广告标题
     r"|(?:PLUS18|杏吧|偶像紀元|國漫風月錄|戀姬物語|春色三國|海贼王18|全次元18)"
     r"|下\s*载\s*APP|下\s*載\s*APP"
     r"|注\s*册|註\s*冊|兑\s*换|兌\s*換|代\s*币|代\s*幣"
     r"|扫\s*码|掃\s*碼|免\s*费\s*玩|免费体验"
-    r"|直\s*播|平\s*台|网\s*址|網\s*址|收\s*藏|不\s*迷\s*路"
+    r"|不\s*迷\s*路|收\s*藏\s*不"
     r"|最\s*新\s*情\s*報|最\s*新\s*位\s*址"
-    r"|A\s*片|脱\s*衣|换\s*脸|女\s*神|主\s*播"
     r"|色\s*情|成人\s*遊|色情遊戲"
     r"|20\s*年\s*信\s*誉",                # 「20年信誉保证」之类
     re.IGNORECASE,
 )
 
+# 弱信号：单独出现可能属于正常标题，只有和强信号/网址/端口等组合时才算广告
+_PROMO_NAME_WEAK_RE = re.compile(
+    r"女\s*神|主\s*播|直\s*播|平\s*台|网\s*址|網\s*址"
+    r"|A\s*片|脱\s*衣|换\s*脸",
+    re.IGNORECASE,
+)
+
+# 弱信号 + 下列任一「广告上下文」才判定为推广物料
+_PROMO_CONTEXT_RE = re.compile(
+    r"www\.|\.com|\.cc|\.xyz|http|点\s*击|点\s*擊|访\s*问|註\s*冊|注\s*册"
+    r"|免费|免費|got|下載|下载|app|APP",
+    re.IGNORECASE,
+)
+
 # 预告片 / 样片后缀（和正片同目录的小体积渲染）
+# 必须覆盖 _VIDEO_EXTS 里的**所有**扩展名，否则像 xyz-NP.ts 这种会漏网。
 _PREVIEW_SUFFIX_RE = re.compile(
-    r"(?:-[GHNRT]P|-R|-sample|-preview|-trailer)\.(?:mp4|mkv|avi|wmv)$",
+    r"(?:-[GHNRT]P|-[Rr]|-sample|-preview|-trailer)"
+    r"\.(?:mp4|mkv|avi|wmv|ts|m2ts|flv|iso)$",
     re.IGNORECASE,
 )
 
@@ -232,13 +258,20 @@ def _is_promo_name(name: str) -> bool:
     """文件名是否带广告 / 推广物料特征。
 
     只看文件名，不看大小。用于挡住体积偏大、靠体积门槛漏网的推广片。
+
+    分两级判定，避免误杀正常影片：
+    - 强信号（广告专用词组）→ 直接判定
+    - 弱信号（女神/主播/直播等也可能是正常片名）→ 需要配合广告上下文才判定
     """
-    if _PROMO_NAME_RE.search(name):
+    if _PROMO_NAME_STRONG_RE.search(name):
         return True
     if _PREVIEW_SUFFIX_RE.search(name):
         return True
     # 大写 .GIF 是广告动图（内容里的 .gif 通常小写且是真实动图）
     if name.endswith(".GIF"):
+        return True
+    # 弱信号需要广告上下文佐证，否则可能是正常标题
+    if _PROMO_NAME_WEAK_RE.search(name) and _PROMO_CONTEXT_RE.search(name):
         return True
     return False
 
@@ -247,11 +280,19 @@ def _classify_videos(videos: List[Path]) -> Tuple[List[Path], List[Dict[str, str
     """把候选视频分成「正片」和「被拒」两组。
 
     返回 ``(real, rejected)``：
-    - ``real``：通过体积门槛且不带广告特征的视频，**按体积从大到小排序**
-      （排序是关键 —— 后续取第一个作正片，从此与目录枚举顺序无关）
+    - ``real``：通过体积门槛、不带广告特征、且**确认已下完**的视频，
+      **按体积从大到小排序**（排序是关键 —— 后续取第一个作正片，
+      从此与目录枚举顺序无关）
     - ``rejected``：``[{"name": ..., "reason": ...}, ...]`` 用于日志/前端提示
+
+    体积在分类时**捕获一次**并随记录一起保存，排序用捕获值 —— 避免排序阶段
+    再 stat() 时文件被并发删除而抛 OSError（曾经导致整次整理失败）。
+
+    未下完检测有两道：
+    1. 同目录存在 ``.part`` / ``.!qb`` 等同名标记 → 直接拒绝
+    2. 体积在短时间内仍在增长 → 拒绝（下载器有时先占最终文件名再写入）
     """
-    real: List[Path] = []
+    real: List[Tuple[Path, int]] = []
     rejected: List[Dict[str, str]] = []
 
     for v in videos:
@@ -260,33 +301,88 @@ def _classify_videos(videos: List[Path]) -> Tuple[List[Path], List[Dict[str, str
             rejected.append({"name": name, "reason": "promo_name"})
             continue
         try:
-            size = v.stat().st_size
+            # 不跟随符号链接（lstat 语义）：避免把别处的文件当成候选统计进来
+            size = v.lstat().st_size
         except OSError:
             rejected.append({"name": name, "reason": "stat_failed"})
             continue
         if size < _MIN_VIDEO_BYTES:
-            rejected.append(
-                {
-                    "name": name,
-                    "reason": f"too_small:{size}",
-                }
-            )
+            rejected.append({"name": name, "reason": f"too_small:{size}"})
             continue
-        real.append(v)
+        # 第 1 道：同名未完成后缀
+        if _has_inprogress_marker(v):
+            rejected.append({"name": name, "reason": "in_progress_marker"})
+            continue
+        # 第 2 道：体积仍在增长 → 还在写入
+        if _is_growing(v, size):
+            rejected.append({"name": name, "reason": "still_growing"})
+            continue
+        real.append((v, size))
 
-    real.sort(key=lambda p: (-p.stat().st_size if p.exists() else 0, p.name.lower()))
-    return real, rejected
+    # 用捕获的 size 排序，不再二次 stat —— 文件中途消失也不会抛异常
+    real.sort(key=lambda ps: (-ps[1], ps[0].name.lower()))
+    return [p for p, _ in real], rejected
+
+
+def _is_growing(path: Path, known_size: int) -> bool:
+    """在短窗口内观察文件是否仍在变大（= 还在下载）。
+
+    读不到大小变化就当作「稳定」，避免一次 OSError 把可用视频永久判死。
+    """
+    try:
+        first = path.lstat().st_size
+        time.sleep(_STABILITY_WINDOW_SEC)
+        second = path.lstat().st_size
+    except OSError:
+        return False
+    # 出现明显增长即认为仍在写入；known_size 只用于日志语境，不参与判定
+    return second > first
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    """``path`` 解析后是否仍在 ``root`` 之内（防止符号链接把外部文件搬走）。"""
+    try:
+        return root.resolve() in path.resolve().parents or path.resolve() == root.resolve()
+    except (OSError, RuntimeError):
+        return False
+
+
+# 判定「还在下载中」的扩展名（partial 标记）。即使文件已经带上视频扩展名，
+# 同目录若存在同名 .part / .!qb / .td 之类，说明它尚未下完，不能搬。
+_INPROGRESS_SUFFIXES = (".part", ".!qb", ".td", ".xltd", ".tmp", ".crdownload", ".downloading")
+
+
+def _has_inprogress_marker(video: Path) -> bool:
+    """同目录下是否存在指向该文件的「未下完」标记文件。"""
+    parent = video.parent
+    base = video.name
+    try:
+        for p in parent.iterdir():
+            lname = p.name.lower()
+            # 同一 basename 加未完成后缀，例如 x.mp4.part / x.mp4.!qb
+            if lname.startswith(base.lower()) and lname.endswith(_INPROGRESS_SUFFIXES):
+                return True
+            # 一些客户端只在同 stem 上加标记
+            stem = video.stem.lower()
+            if lname.startswith(stem) and lname.endswith(_INPROGRESS_SUFFIXES):
+                return True
+    except OSError:
+        # 读不了目录就无法确认，保守视为「不安全」，交给上层跳过
+        return True
+    return False
 
 
 def _select_best_videos(src: Path) -> Tuple[List[Path], List[Dict[str, str]]]:
     """从 NAS 下载项里选出真正该搬走的视频。
 
-    策略（顺序很重要）：
+    策略：
     1. 先扫顶层，得到 ``(real, rejected)``
-    2. 顶层没有合格正片时，**递归**扫一层子目录再试
-       （历史 bug：正片在 ``<code>/sub/`` 子目录里，而顶层只有广告，
-       旧逻辑只看一层 → 只能搬广告）
-    3. 全程只在内存里判断，不动文件
+    2. 顶层没有合格正片时，扫**一层子目录**；所有子目录的候选**合并后再排序**，
+       避免「先到先得」选出较小的一个（旧实现一遇到第一个有候选的子目录就 return）
+    3. 符号链接子目录一律跳过，且候选必须 resolve 后仍在下载项内 —— 防止把
+       下载项之外的文件改名搬进库
+    4. 子目录读不了（OSError）只记录、不中止；单个坏目录不该让整次整理失败
+    5. 全程只在内存里判断，不动文件
 
     Returns ``(real, rejected)``；``real`` 为空表示「还没有可搬的正片」。
     """
@@ -300,18 +396,41 @@ def _select_best_videos(src: Path) -> Tuple[List[Path], List[Dict[str, str]]]:
     if real:
         return real, rejected
 
-    # 顶层没有正片 → 往下看一层子目录
-    for sub in src.iterdir():
-        if not sub.is_dir():
+    # 顶层没有正片 → 扫一层子目录，但**收集全部**子目录的候选后再统一排序
+    nested_real: List[Path] = []
+    try:
+        children = list(src.iterdir())
+    except OSError as e:
+        rejected.append({"name": f"<{src.name}>", "reason": f"listdir_failed:{e}"})
+        return [], rejected
+
+    for sub in children:
+        if not sub.is_dir() or sub.is_symlink():
+            # 符号链接目录直接跳过（否则可把库外文件搬走）
+            if sub.is_symlink():
+                rejected.append({"name": f"{sub.name}/", "reason": "symlink_dir"})
             continue
-        sub_real, sub_rejected = _classify_videos(_collect_videos(sub))
+        try:
+            sub_real, sub_rejected = _classify_videos(_collect_videos(sub))
+        except OSError as e:
+            # 一个子目录读不了，记录后继续看其它子目录
+            rejected.append({"name": f"{sub.name}/", "reason": f"listdir_failed:{e}"})
+            continue
         rejected.extend(
             {"name": f"{sub.name}/{r['name']}", "reason": r["reason"]} for r in sub_rejected
         )
-        if sub_real:
-            return sub_real, rejected
+        # 候选必须仍在下载项内部（防线：软链文件 / 挂载点逃逸）
+        for v in sub_real:
+            if _is_within(v, src):
+                nested_real.append(v)
+            else:
+                rejected.append({"name": f"{sub.name}/{v.name}", "reason": "outside_download_item"})
 
-    return [], rejected
+    if not nested_real:
+        return [], rejected
+
+    # 合并后按体积重排，保证跨子目录也选最大
+    return _classify_videos(nested_real)[0], rejected
 
 
 def _copy_wanted_files(src_dir: Path, dst_dir: Path) -> Dict[str, int]:
@@ -454,16 +573,38 @@ def _move_videos(
         if dst.exists():
             out["skipped"].append({"src": str(primary), "reason": "exists"})
             return out
-        # 跨盘移动（NAS -> 本地盘）：先 copy 再 unlink，避免 rename 跨盘失败
+        # 跨盘移动（NAS -> 本地盘）：先 copy 再 unlink，避免 rename 跨盘失败。
+        # 并发保护：两个整理请求可能同时通过 dst.exists() 检查，随后都走 copy2
+        # 写同一个目标文件 → 内容互相覆盖导致损坏。做法是**先写唯一临时文件**，
+        # 全部写完后再原子 rename 到 dst；rename(exist_ok=False) 保证只有一个
+        # 请求能成功落地，另一个收到 FileExistsError 并按 exists 跳过。
         try:
-            rename(primary, dst)  # 同盘用 rename（快）
+            rename(primary, dst)  # 同盘用 rename（快且原子）
         except OSError:
-            shutil.copy2(primary, dst)
+            tmp = dst_dir / f".{dst_name}.{os.getpid()}.{uuid.uuid4().hex}.part"
+            try:
+                shutil.copy2(primary, tmp)
+                # 原子落位：若 dst 已被并发请求创建，这里会抛 FileExistsError。
+                # 优先用硬链接（POSIX 下 O_EXCL 语义），不支持时回退到 rename。
+                if hasattr(os, "link"):
+                    os.link(tmp, dst)
+                else:
+                    tmp.rename(dst)
+            finally:
+                # 无论成败都清理临时文件，避免残留
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
             try:
                 primary.unlink()
             except OSError:
                 pass  # copy 成功，源文件删不掉也不致命
         out["moved"].append({"src": str(primary), "dst": str(dst)})
+    except FileExistsError:
+        # 并发请求已先落地同一个目标名 → 本请求按「已存在」跳过，不覆盖
+        out["skipped"].append({"src": str(primary), "reason": "exists"})
     except OSError as e:
         out["errors"].append({"src": str(primary), "error": str(e)})
     return out
@@ -675,14 +816,32 @@ def organize_movie(
     dest_dir = Path(lib_root) / month / f"{code_norm} {safe_title}"
 
     if dest_dir.exists():
-        return {
-            "ok": False,
-            "skipped": "already_organized",
-            "code": code_norm,
-            "dest_folder": str(dest_dir),
-            "error": f"目标目录已存在（{dest_dir.name}），跳过",
-            "dry_run": dry_run,
-        }
+        # 只有「已经有视频」才算真的已整理。若目标目录里只有元数据
+        # （海报/NFO/样图）而没有视频（上一轮因为没找到合格正片留下了
+        # 空壳），必须允许继续往下走到找视频的步骤，否则正片永远补不上。
+        has_video = False
+        try:
+            for p in dest_dir.iterdir():
+                if p.is_file() and p.suffix.lower() in _VIDEO_EXTS:
+                    has_video = True
+                    break
+        except OSError:
+            # 读不了目标目录 → 保守按已整理处理，不重复搬
+            has_video = True
+
+        if has_video:
+            return {
+                "ok": False,
+                "skipped": "already_organized",
+                "code": code_norm,
+                "dest_folder": str(dest_dir),
+                "error": f"目标目录已存在且有视频（{dest_dir.name}），跳过",
+                "dry_run": dry_run,
+            }
+        # 只有元数据的空壳目录 → 继续走，允许补齐视频
+        logger.info(
+            f"[{code_norm}] 目标目录存在但缺少视频（仅元数据），继续尝试补齐：{dest_dir}"
+        )
 
     if dry_run:
         # dry_run 路径：只列计划，不实际写盘 / 不触发回调
@@ -786,12 +945,16 @@ def organize_movie(
         # 目录里没有任何合格正片（只剩广告 / 预告 / 未下完）。
         # **绝不**搬广告片，也**不**删除源目录 —— 正片可能还没下完，
         # 删掉会让用户丢失下载进度。保留源，等下次整理时再选。
+        #
+        # 关键：这里返回 ok=False。若返回 ok=True，调用方会把这个
+        # 「只有元数据、没有视频」的目录当成已整理成功并写进索引，
+        # 之后重试会撞上 already_organized 而永远补不上正片。
         logger.warning(
             f"[{code_norm}] 未找到合格正片（大小门槛 {_MIN_VIDEO_BYTES} bytes），"
             f"保留源目录不移动、不删除：{nas_item}"
         )
         return {
-            "ok": True,
+            "ok": False,
             "code": code_norm,
             "wanted_folder": str(wanted_dir),
             "dest_folder": str(dest_dir),
@@ -809,6 +972,9 @@ def organize_movie(
                 f"没有合格正片（已跳过 {len(rejected)} 个候选）；源目录已保留，可稍后重试"
             ),
             "rejected_videos": rejected,
+            # 让调用方能区分「没视频」和「真失败」，并允许稍后重试而不被
+            # already_organized 挡住
+            "retryable": True,
             "error": None,
             "dry_run": dry_run,
         }
@@ -819,27 +985,58 @@ def organize_movie(
         f"{len(move_stats['skipped'])} 个跳过，{len(move_stats['errors'])} 个失败"
     )
 
-    # 7) 清理源（如果是文件夹，把剩余非视频内容一起删；如果空了也删）
+    # 7) 清理源（如果是文件夹）
+    #
+    # **关键**：只删「确认可以删」的内容，绝不连带删掉不该消失的文件。
+    # 历史 bug：整理完直接 unlink 剩余视频 + rmtree 整个目录，把被判定为
+    # 广告/预告/非首选的候选、以及可能还在下载的数据一起删了 —— 用户因此
+    # 丢失下载进度和备用文件。
+    #
+    # 现在的规则：
+    #   - 只删已成功搬走的那一个文件（若它还在）
+    #   - 目录里若还有**其它视频或被拒候选**，保留整目录，仅在结果里报告
+    #   - 只有目录已空 / 只剩纯广告杂物时才考虑删除
+    moved_srcs = {Path(m["src"]) for m in move_stats["moved"]}
+    rejected_names = {r["name"] for r in rejected}
+
+    def _dir_still_has_candidates(d: Path) -> bool:
+        """目录里是否还有视频文件（含被拒候选，一律保守保留）。"""
+        try:
+            for p in d.iterdir():
+                if p.is_file() and p.suffix.lower() in _VIDEO_EXTS:
+                    return True
+            return False
+        except OSError:
+            return True  # 读不了 → 保守判定为「有内容」，不要删
+
     source_removed = False
     if src_was_dir:
-        # 移动完后尝试清理源文件夹
-        # 1) 移除我们移走的视频文件（如果还在）
-        for v in videos:
+        # 1) 只清掉已搬走的那个源文件
+        for v in list(moved_srcs):
             if v.exists():
                 try:
                     v.unlink()
                 except OSError:
                     pass
-        # 2) 删除空目录
-        source_removed = _cleanup_empty_dir(nas_item)
-        if not source_removed:
-            # 还有残留内容 -> 整体删除（用户说"如果下载的是一个文件夹...应该将这个文件夹删除"）
-            try:
-                shutil.rmtree(nas_item)
-                source_removed = True
-                logger.info(f"[{code_norm}] 删除 NAS 源文件夹：{nas_item}")
-            except OSError as e:
-                logger.warning(f"删除 NAS 源文件夹失败 {nas_item}：{e}")
+
+        # 2) 还有候选视频（备用版本 / 被拒的广告 / 未下完的正片）→ 保留目录
+        has_videos = _dir_still_has_candidates(nas_item)
+        if has_videos:
+            kept = sorted(rejected_names)[:8]
+            logger.info(
+                f"[{code_norm}] 源目录仍有视频文件，保留不删除：{nas_item}"
+                + (f"（保留候选：{', '.join(kept)}）" if kept else "")
+            )
+        else:
+            # 3) 没有视频了 → 先删空目录，还不行才整体删（只剩广告 url/html 等杂物）
+            source_removed = _cleanup_empty_dir(nas_item)
+            if not source_removed:
+                try:
+                    shutil.rmtree(nas_item)
+                    source_removed = True
+                    logger.info(f"[{code_norm}] 删除 NAS 源文件夹：{nas_item}")
+                except OSError as e:
+                    logger.warning(f"删除 NAS 源文件夹失败 {nas_item}：{e}")
 
     # 8) 触发 library scanner 更新索引（让前端的"本地已有"徽章立刻亮起）
     if on_library_change is not None:
@@ -858,10 +1055,14 @@ def organize_movie(
         "files_skipped": files_stats["skipped"],
         "files_errored": files_stats["errors"],
         "videos_moved": len(move_stats["moved"]),
-        "videos_skipped": len(move_stats["skipped"]),
+        # 跳过数 = 移动阶段跳过 + 被质量门拒掉的候选，让调用方看到全貌
+        "videos_skipped": len(move_stats["skipped"]) + len(rejected),
         "videos_errored": len(move_stats["errors"]),
         "nas_source": str(nas_item),
         "nas_source_removed": source_removed,
+        # 暴露被拒候选及原因，前端/API 可以看到「哪些文件被过滤、为什么」
+        "rejected_videos": rejected,
+        "skipped_videos": move_stats["skipped"],
         "error": None,
         "dry_run": dry_run,
     }
