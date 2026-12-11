@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from javlibraryscrapy.library.backfill import backfill_library
-from scrapling.fetchers import AsyncDynamicSession
+from javlibraryscrapy.scraping.compat import AsyncBrowserSession
 
 if TYPE_CHECKING:
     from .library import GalleryState
@@ -300,7 +300,7 @@ class LibraryBackfillService:
     ) -> None:
         # 从 gallery_state 读 JAVBus session 配置（与 .env 同步）
         gs = self.gallery_state
-        async with AsyncDynamicSession(
+        async with AsyncBrowserSession(
             load_dom=gs.proxy is not None or True,  # 保持与父类 __init__ 一致行为
             network_idle=True,
             disable_resources=True,

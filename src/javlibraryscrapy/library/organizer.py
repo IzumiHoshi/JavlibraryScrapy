@@ -667,7 +667,7 @@ def ensure_nfo(
     import concurrent.futures
     import shutil as _shutil
     import tempfile
-    from scrapling.fetchers import AsyncDynamicSession
+    from javlibraryscrapy.scraping.compat import AsyncBrowserSession
 
     with tempfile.TemporaryDirectory(prefix="javlibraryscrapy_ensure_nfo_") as tmp_root:
         spider = JavbusSpider(root_dir=Path(tmp_root))
@@ -675,7 +675,7 @@ def ensure_nfo(
         spider.proxy = javbus_proxy
 
     async def _fetch() -> Optional[Dict[str, Any]]:
-        async with AsyncDynamicSession(
+        async with AsyncBrowserSession(
             load_dom=spider.load_dom,
             network_idle=spider.network_idle,
             disable_resources=spider.disable_resources,
@@ -884,7 +884,19 @@ def organize_movie(
                 for extra in videos[1:]:
                     _add_plan(f"[skip] {extra.name}  (not_primary)")
                 if src_was_dir:
-                    _add_plan(f"[rmtree] {nas_item}")
+                    # 预览必须与实际执行路径一致：只有当目录里不再剩任何视频
+                    # （即被搬走的就是唯一的视频）时才删源；若还有被拒候选 /
+                    # 备用版本 / 未下完的正片，实际执行会保留目录，预览也要这么说。
+                    remaining_videos = [r for r in rejected] + [
+                        {"name": e.name} for e in videos[1:]
+                    ]
+                    if remaining_videos:
+                        _add_plan(
+                            f"[keep] {nas_item} —— 仍有 {len(remaining_videos)} 个未搬走的"
+                            f"视频文件（含被拒候选/备份），实际执行会保留源目录"
+                        )
+                    else:
+                        _add_plan(f"[rmtree] {nas_item}")
         return {
             "ok": True,
             "code": code_norm,

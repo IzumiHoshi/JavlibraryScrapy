@@ -18,7 +18,7 @@ import logging
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
-from scrapling.fetchers import AsyncDynamicSession
+from javlibraryscrapy.scraping.compat import AsyncBrowserSession
 
 from javlibraryscrapy.library.scanner import COVER_NAMES, FANART_NAMES, VIDEO_EXTENSIONS
 from javlibraryscrapy.scraping.javbus import JavbusSpider
@@ -96,7 +96,7 @@ async def refresh_library_movie(
     emit(logging.INFO, f"开始刷新 {carid}：{url}")
 
     try:
-        async with AsyncDynamicSession(
+        async with AsyncBrowserSession(
             load_dom=spider.load_dom,
             network_idle=spider.network_idle,
             disable_resources=spider.disable_resources,

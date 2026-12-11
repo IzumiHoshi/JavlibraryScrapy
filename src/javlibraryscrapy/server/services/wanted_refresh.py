@@ -393,7 +393,7 @@ def refresh_wanted(
     try:
         from javlibraryscrapy.scraping.javbus import JavbusSpider
         from javlibraryscrapy.scraping.javlibrary import JAVLibrarySpider
-        from scrapling.fetchers import AsyncDynamicSession
+        from javlibraryscrapy.scraping.compat import AsyncBrowserSession
     except ImportError as e:
         job._set(status="done", phase="error", error=f"导入爬虫失败：{e}", finished_at=_now())
         return
@@ -423,7 +423,7 @@ def refresh_wanted(
         # 这样行为和原 ``uv run javlibrary_scrapling.py`` 一致。
         async def _fetch_wanted() -> List[Dict[str, Any]]:
             remote: List[Dict[str, Any]] = []
-            async with AsyncDynamicSession(
+            async with AsyncBrowserSession(
                 load_dom=True,
                 network_idle=True,
                 disable_resources=False,
@@ -510,7 +510,7 @@ def refresh_wanted(
             bus_spider.proxy = javbus_proxy
 
             async def _fetch_all() -> None:
-                async with AsyncDynamicSession(
+                async with AsyncBrowserSession(
                     load_dom=bus_spider.load_dom,
                     network_idle=bus_spider.network_idle,
                     disable_resources=bus_spider.disable_resources,
@@ -866,7 +866,7 @@ def scrape_batch_javbus(
 
     try:
         from javlibraryscrapy.scraping.exporter import MovieExporter
-        from scrapling.fetchers import AsyncDynamicSession
+        from javlibraryscrapy.scraping.compat import AsyncBrowserSession
     except ImportError as e:
         return [
             {"code": c, "ok": False, "error": f"导入爬虫失败：{e}"}
@@ -902,7 +902,7 @@ def scrape_batch_javbus(
     async def _run() -> None:
         # 单 session 复用：caller（这里）管生命周期，MovieExporter.export_movies
         # 收到 session= 后不会自己再 async with 一个新的。
-        async with AsyncDynamicSession(
+        async with AsyncBrowserSession(
             load_dom=exporter.load_dom,
             network_idle=exporter.network_idle,
             disable_resources=exporter.disable_resources,

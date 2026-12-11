@@ -10,7 +10,7 @@ from typing import List, Dict, Any, Optional
 import os
 from urllib.parse import urlparse
 from dotenv import load_dotenv
-from scrapling.fetchers import AsyncDynamicSession
+from javlibraryscrapy.scraping.compat import AsyncBrowserSession
 import asyncio
 import requests
 
@@ -447,7 +447,7 @@ class JavbusSpider:
             self.timeout,
         )
         # 单独运行时自己管理 session 生命周期
-        async with AsyncDynamicSession(
+        async with AsyncBrowserSession(
             load_dom=self.load_dom,
             network_idle=self.network_idle,
             disable_resources=self.disable_resources,
