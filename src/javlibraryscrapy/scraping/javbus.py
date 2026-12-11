@@ -10,7 +10,7 @@ from typing import List, Dict, Any, Optional
 import os
 from urllib.parse import urlparse
 from dotenv import load_dotenv
-from scrapling.fetchers import AsyncDynamicSession
+from javlibraryscrapy.scraping.compat import AsyncBrowserSession
 import asyncio
 import requests
 
@@ -447,7 +447,7 @@ class JavbusSpider:
             self.timeout,
         )
         # 单独运行时自己管理 session 生命周期
-        async with AsyncDynamicSession(
+        async with AsyncBrowserSession(
             load_dom=self.load_dom,
             network_idle=self.network_idle,
             disable_resources=self.disable_resources,
@@ -458,7 +458,7 @@ class JavbusSpider:
             await self._crawl_car_list(car_list, session)
 
     async def _crawl_car_list(
-        self, car_list: List[tuple], session: "AsyncDynamicSession"
+        self, car_list: List[tuple], session: "AsyncBrowserSession"
     ):
         """共用循环：从 JAVBus 抓页 + 解析 + process_movie（每部 try/except 隔离）。"""
         for car_id, video_path in car_list:
