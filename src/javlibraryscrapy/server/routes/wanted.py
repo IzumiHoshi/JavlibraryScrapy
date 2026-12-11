@@ -635,11 +635,26 @@ def register(app: FastAPI) -> None:
             # 请求时才被创建），导致 wanted 列表上的 status_filter 永远是空集。
             from .zspace import _get_or_create_client
             zspace_client = _get_or_create_client(request)
-            (nas_downloading, nas_completed, nas_downloading_progress) = (
-                await zspace_client.get_download_codes()
-            )
+            # get_download_codes() 返回 **5** 个值：downloading / completed /
+            # progress / unknown_status_codes / all_codes。
+            # 历史 bug：这里曾按 3 个解包，抛 ValueMismatch("too many values
+            # to unpack (expected 3)") 后被下面的 except 静默吞掉，于是 NAS
+            # 状态永远是空集 —— 表现为「下载中 / 已下载」两个 chip 恒为 0，
+            # 而 NAS 上明明有在下载的任务。改动此签名时必须同步这里。
+            (
+                nas_downloading,
+                nas_completed,
+                nas_downloading_progress,
+                _nas_unknown,
+                _nas_all,
+            ) = await zspace_client.get_download_codes()
         except Exception as e:  # noqa: BLE001
-            logger.debug(f"list_wanted: NAS codes 不可用 ({e})，按空集处理")
+            # 用 warning 而非 debug：这个降级会让状态筛选整体失效（所有 wanted
+            # 归入 none），静默会掩盖真实故障。
+            logger.warning(
+                f"list_wanted: NAS codes 不可用 ({type(e).__name__}: {e})，"
+                f"状态筛选降级为空集（下载中/已下载 计数将为 0）"
+            )
 
         # local_exists set（O(N)，in-memory library_index 扫描）。
         # 整理完的车牌 → 走 LibraryIndex.find_match 双向前缀匹配，
