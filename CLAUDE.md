@@ -257,3 +257,7 @@ JAVLibrary 在 `main()` 中直接读取 `JAVLIBRARY_URL` / `PROXY_JAVLIBRARY_ENA
 
 - `deprecated/javbus.py`、`deprecated/javbus_scrapy.py` — 旧的 Selenium/Scrapy 实现，仅作参考保留。
 - `docs/archive/` — 历史开发文档（Scrapling 迁移、403 排查等）。归档的 JAVLibrary-scraper skill 描述见 `docs/archive/SKILL.md`。
+
+## PR review workflow
+
+Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within **5 minutes**, or the check appears but has not finished within **10 minutes**, carry on without it and note in the PR that the review did not complete.
