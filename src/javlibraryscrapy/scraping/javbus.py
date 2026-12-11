@@ -458,7 +458,7 @@ class JavbusSpider:
             await self._crawl_car_list(car_list, session)
 
     async def _crawl_car_list(
-        self, car_list: List[tuple], session: "AsyncDynamicSession"
+        self, car_list: List[tuple], session: "AsyncBrowserSession"
     ):
         """共用循环：从 JAVBus 抓页 + 解析 + process_movie（每部 try/except 隔离）。"""
         for car_id, video_path in car_list:

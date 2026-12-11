@@ -188,6 +188,33 @@ def _collect_videos(src: Path) -> List[Path]:
     return []
 
 
+def _videos_remaining(d: Path, exclude: Optional[Path] = None) -> List[Path]:
+    """递归列出目录里**除 exclude 之外**的视频文件。
+
+    **必须递归**：下载包常把正片放在子目录里（例如 ``XXX/part1/XXX.mp4``），
+    只查第一层会漏掉它们，随后 rmtree 把子目录里的候选视频一并删掉 —— 而
+    dry-run 预览承诺的是 [keep]。
+
+    ``exclude`` 用于 dry-run：那时被选中的视频**还没被搬走**，必须先排除它，
+    否则任何目录都会被误判成「还有视频」而显示 [keep]。
+
+    dry-run 计划与实际执行**共用这一个函数**，避免两边给出相反的结论
+    （一边说保留、一边真删）。
+    """
+    try:
+        out = [
+            p
+            for p in d.rglob("*")
+            if p.is_file() and p.suffix.lower() in _VIDEO_EXTS
+        ]
+    except OSError:
+        # 读不了 → 保守判定为「有内容」，不要删
+        return [d / "<unreadable>"]
+    if exclude is not None:
+        out = [p for p in out if p != exclude]
+    return out
+
+
 # ---------------------------------------------------------------------------
 # 视频质量过滤 —— 排除下载包里的广告 / 预告片
 # ---------------------------------------------------------------------------
@@ -884,16 +911,12 @@ def organize_movie(
                 for extra in videos[1:]:
                     _add_plan(f"[skip] {extra.name}  (not_primary)")
                 if src_was_dir:
-                    # 预览必须与实际执行路径一致：只有当目录里不再剩任何视频
-                    # （即被搬走的就是唯一的视频）时才删源；若还有被拒候选 /
-                    # 备用版本 / 未下完的正片，实际执行会保留目录，预览也要这么说。
-                    remaining_videos = [r for r in rejected] + [
-                        {"name": e.name} for e in videos[1:]
-                    ]
-                    if remaining_videos:
+                    # 预览必须与实际执行一致：共用 _videos_remaining。
+                    # dry-run 时正片还没搬走，所以用 exclude 排除它。
+                    if _videos_remaining(nas_item, exclude=v):
                         _add_plan(
-                            f"[keep] {nas_item} —— 仍有 {len(remaining_videos)} 个未搬走的"
-                            f"视频文件（含被拒候选/备份），实际执行会保留源目录"
+                            f"[keep] {nas_item} —— 仍有未搬走的视频文件"
+                            f"（含被拒候选/备份/子目录内的候选），实际执行会保留源目录"
                         )
                     else:
                         _add_plan(f"[rmtree] {nas_item}")
@@ -1011,16 +1034,6 @@ def organize_movie(
     moved_srcs = {Path(m["src"]) for m in move_stats["moved"]}
     rejected_names = {r["name"] for r in rejected}
 
-    def _dir_still_has_candidates(d: Path) -> bool:
-        """目录里是否还有视频文件（含被拒候选，一律保守保留）。"""
-        try:
-            for p in d.iterdir():
-                if p.is_file() and p.suffix.lower() in _VIDEO_EXTS:
-                    return True
-            return False
-        except OSError:
-            return True  # 读不了 → 保守判定为「有内容」，不要删
-
     source_removed = False
     if src_was_dir:
         # 1) 只清掉已搬走的那个源文件
@@ -1031,9 +1044,10 @@ def organize_movie(
                 except OSError:
                     pass
 
-        # 2) 还有候选视频（备用版本 / 被拒的广告 / 未下完的正片）→ 保留目录
-        has_videos = _dir_still_has_candidates(nas_item)
-        if has_videos:
+        # 2) 还有候选视频（备用版本 / 被拒的广告 / 未下完的正片 / 子目录里的候选）
+        #    → 保留目录。此时已搬走的文件刚被 unlink，所以不必再 exclude。
+        remaining = _videos_remaining(nas_item)
+        if remaining:
             kept = sorted(rejected_names)[:8]
             logger.info(
                 f"[{code_norm}] 源目录仍有视频文件，保留不删除：{nas_item}"
