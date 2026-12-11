@@ -683,16 +683,33 @@ def _move_videos(
 
 
 def _cleanup_empty_dir(path: Path) -> bool:
-    """如果目录空（或仅含隐藏文件），删掉。返回是否成功删除。"""
+    """如果目录真为空（或仅含隐藏文件），删掉它。返回是否成功删除。
+
+    **绝不做递归删除**：清理阶段的目录内容可能随时变化（下载器仍在写、
+    别的整理任务并发），递归删除会把「扫描之后才落地」的文件一并删掉。
+    这里只做非递归判定 + 非递归删除：
+
+      - 顶层还有任何非隐藏条目（含子目录）→ 不动它
+      - 只剩隐藏杂物 → 先逐个删掉这些隐藏文件，再 rmdir
+      - rmdir 遇到 ENOTEMPTY（期间有新文件落地）→ 保留，返回 False
+    """
     if not path.exists() or not path.is_dir():
         return False
     try:
-        # 是否有非隐藏文件
-        for p in path.iterdir():
-            if not p.name.startswith("."):
+        entries = list(path.iterdir())
+        non_hidden = [p for p in entries if not p.name.startswith(".")]
+        if non_hidden:
+            return False
+        # 仅剩隐藏杂物：逐个删除（只删文件/空目录，仍不递归）
+        for p in entries:
+            try:
+                if p.is_dir() and not p.is_symlink():
+                    p.rmdir()  # 非空会抛 OSError → 落到 except，保留
+                else:
+                    p.unlink()
+            except OSError:
                 return False
-        # 全是隐藏文件 -> 删整个目录
-        shutil.rmtree(path)
+        path.rmdir()
         return True
     except OSError as e:
         logger.warning(f"清理空目录 {path} 失败：{e}")
