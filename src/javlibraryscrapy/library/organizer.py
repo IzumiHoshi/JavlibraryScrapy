@@ -188,6 +188,78 @@ def _collect_videos(src: Path) -> List[Path]:
     return []
 
 
+def _safe_title_for_filename(title: str) -> str:
+    """把标题清洗成文件名可用的片段（Windows 不允许 <>:"/\\|?*）。"""
+    return re.sub(r'[<>:"/\\|?*]', "_", title).strip()
+
+
+def _target_path(code: str, title: str, ext: str, dst_dir: Path) -> Path:
+    """整理后视频的目标路径 —— dry-run 与执行路径必须算出同一个结果。"""
+    return dst_dir / f"{code} {_safe_title_for_filename(title)}{ext}"
+
+
+def _scan_videos(d: Path) -> Tuple[List[Path], bool]:
+    """递归扫描目录里的视频文件，返回 ``(视频列表, 扫描是否完整)``。
+
+    **必须递归**：下载包常把正片放在子目录里（例如 ``XXX/part1/XXX.mp4``），
+    只查第一层会漏掉它们，随后 rmtree 把子目录里的候选视频一并删掉 —— 而
+    dry-run 预览承诺的是 [keep]。
+
+    **扫描完整性必须显式追踪**：``Path.rglob`` 遇到不可读目录 / 超长路径 /
+    悬空符号链接时会**静默跳过**，调用方无法分辨「目录确实空了」和「有些子
+    树没读成功」。据此删目录就会把没扫到的视频一起删掉。所以这里改用
+    ``os.walk(onerror=...)``，任何扫描错误都记进 ``complete=False``，调用方
+    见到不完整就一律保留源目录。
+    """
+    found: List[Path] = []
+    errors: List[OSError] = []
+
+    def _onerror(e: OSError) -> None:
+        errors.append(e)
+
+    # os.walk 对「目录不存在」会静默返回空列表而不报错，那样就分不清「真的空了」
+    # 和「路径没了」。先显式确认顶层可访问；不存在按「无视频、扫描完整」处理
+    # （没有东西可删，也就不存在误删）。
+    if not d.exists():
+        return found, True
+    if not os.access(d, os.R_OK):
+        logger.warning(f"目录不可读：{d} —— 按保守策略保留")
+        return found, False
+
+    try:
+        for root, _dirs, files in os.walk(d, onerror=_onerror):
+            for name in files:
+                p = Path(root) / name
+                if p.suffix.lower() in _VIDEO_EXTS:
+                    found.append(p)
+    except OSError as e:  # os.walk 自身抛（如 d 本身不可读）
+        errors.append(e)
+
+    if errors:
+        logger.warning(
+            f"扫描 {d} 时有 {len(errors)} 处错误，无法确认是否还有视频"
+            f"（首个：{errors[0]}）—— 按保守策略保留源目录"
+        )
+        return found, False
+    return found, True
+
+
+def _videos_remaining(
+    d: Path, exclude: Optional[Path] = None
+) -> Tuple[List[Path], bool]:
+    """``_scan_videos`` 的薄封装，排除 ``exclude``。
+
+    ``exclude`` 用于 dry-run：那时被选中的视频**还没被搬走**，必须先排除它，
+    否则任何目录都会被误判成「还有视频」而显示 [keep]。
+
+    返回 ``(剩余视频列表, 扫描是否完整)``。
+    """
+    found, complete = _scan_videos(d)
+    if exclude is not None:
+        found = [p for p in found if p != exclude]
+    return found, complete
+
+
 # ---------------------------------------------------------------------------
 # 视频质量过滤 —— 排除下载包里的广告 / 预告片
 # ---------------------------------------------------------------------------
@@ -611,16 +683,33 @@ def _move_videos(
 
 
 def _cleanup_empty_dir(path: Path) -> bool:
-    """如果目录空（或仅含隐藏文件），删掉。返回是否成功删除。"""
+    """如果目录真为空（或仅含隐藏文件），删掉它。返回是否成功删除。
+
+    **绝不做递归删除**：清理阶段的目录内容可能随时变化（下载器仍在写、
+    别的整理任务并发），递归删除会把「扫描之后才落地」的文件一并删掉。
+    这里只做非递归判定 + 非递归删除：
+
+      - 顶层还有任何非隐藏条目（含子目录）→ 不动它
+      - 只剩隐藏杂物 → 先逐个删掉这些隐藏文件，再 rmdir
+      - rmdir 遇到 ENOTEMPTY（期间有新文件落地）→ 保留，返回 False
+    """
     if not path.exists() or not path.is_dir():
         return False
     try:
-        # 是否有非隐藏文件
-        for p in path.iterdir():
-            if not p.name.startswith("."):
+        entries = list(path.iterdir())
+        non_hidden = [p for p in entries if not p.name.startswith(".")]
+        if non_hidden:
+            return False
+        # 仅剩隐藏杂物：逐个删除（只删文件/空目录，仍不递归）
+        for p in entries:
+            try:
+                if p.is_dir() and not p.is_symlink():
+                    p.rmdir()  # 非空会抛 OSError → 落到 except，保留
+                else:
+                    p.unlink()
+            except OSError:
                 return False
-        # 全是隐藏文件 -> 删整个目录
-        shutil.rmtree(path)
+        path.rmdir()
         return True
     except OSError as e:
         logger.warning(f"清理空目录 {path} 失败：{e}")
@@ -667,7 +756,7 @@ def ensure_nfo(
     import concurrent.futures
     import shutil as _shutil
     import tempfile
-    from scrapling.fetchers import AsyncDynamicSession
+    from javlibraryscrapy.scraping.compat import AsyncBrowserSession
 
     with tempfile.TemporaryDirectory(prefix="javlibraryscrapy_ensure_nfo_") as tmp_root:
         spider = JavbusSpider(root_dir=Path(tmp_root))
@@ -675,7 +764,7 @@ def ensure_nfo(
         spider.proxy = javbus_proxy
 
     async def _fetch() -> Optional[Dict[str, Any]]:
-        async with AsyncDynamicSession(
+        async with AsyncBrowserSession(
             load_dom=spider.load_dom,
             network_idle=spider.network_idle,
             disable_resources=spider.disable_resources,
@@ -884,7 +973,35 @@ def organize_movie(
                 for extra in videos[1:]:
                     _add_plan(f"[skip] {extra.name}  (not_primary)")
                 if src_was_dir:
-                    _add_plan(f"[rmtree] {nas_item}")
+                    # 预览必须与实际执行一致：共用 _videos_remaining 和 _target_path。
+                    # dry-run 时正片还没搬走，所以用 exclude 排除它 —— 但**只有
+                    # 在正片确实会被移走时**才排除。_move_videos 有三种失败路径
+                    # 会让正片留在源目录（目标已存在 -> skipped、copy 失败 ->
+                    # errors、copy 成功但 unlink 失败），那时执行路径会看到正片
+                    # 还在并保留目录，预览若报 [rmtree] 就是在骗用户。
+                    move_expected = not _target_path(
+                        code_norm, safe_title, v.suffix.lower(), dest_dir
+                    ).exists()
+                    remaining, complete = _videos_remaining(
+                        nas_item, exclude=v if move_expected else None
+                    )
+                    if not complete:
+                        _add_plan(
+                            f"[keep] {nas_item} —— 扫描不完整，无法确认是否还有视频，"
+                            f"按保守策略保留源目录"
+                        )
+                    elif remaining:
+                        _add_plan(
+                            f"[keep] {nas_item} —— 仍有未搬走的视频文件"
+                            f"（含被拒候选/备份/子目录内的候选），实际执行会保留源目录"
+                        )
+                    elif not move_expected:
+                        _add_plan(
+                            f"[keep] {nas_item} —— 目标文件已存在，正片不会被移走，"
+                            f"实际执行会保留源目录"
+                        )
+                    else:
+                        _add_plan(f"[rmtree] {nas_item}")
         return {
             "ok": True,
             "code": code_norm,
@@ -999,16 +1116,6 @@ def organize_movie(
     moved_srcs = {Path(m["src"]) for m in move_stats["moved"]}
     rejected_names = {r["name"] for r in rejected}
 
-    def _dir_still_has_candidates(d: Path) -> bool:
-        """目录里是否还有视频文件（含被拒候选，一律保守保留）。"""
-        try:
-            for p in d.iterdir():
-                if p.is_file() and p.suffix.lower() in _VIDEO_EXTS:
-                    return True
-            return False
-        except OSError:
-            return True  # 读不了 → 保守判定为「有内容」，不要删
-
     source_removed = False
     if src_was_dir:
         # 1) 只清掉已搬走的那个源文件
@@ -1019,24 +1126,38 @@ def organize_movie(
                 except OSError:
                     pass
 
-        # 2) 还有候选视频（备用版本 / 被拒的广告 / 未下完的正片）→ 保留目录
-        has_videos = _dir_still_has_candidates(nas_item)
-        if has_videos:
+        # 2) 还有候选视频（备用版本 / 被拒的广告 / 未下完的正片 / 子目录里的候选）
+        #    → 保留目录。此时已搬走的文件刚被 unlink，所以不必再 exclude。
+        #
+        #    **扫描不完整一律保留**：os.walk 若在某些子树上报错（无权限 / 超长
+        #    路径 / 悬空链接），我们无法确认目录是否真的空了，此时删目录可能
+        #    连带删掉没扫到的视频。
+        #
+        #    **移动失败也一律保留**：正片因 dst 已存在 / copy 失败 / unlink 失败
+        #    而留在源目录时，它仍然是一个视频，trivially 会被 remaining 捕获；
+        #    但若扫描失败则连这个都看不到，所以上面的 complete 判断是必须的。
+        remaining, complete = _videos_remaining(nas_item)
+        if remaining or not complete:
             kept = sorted(rejected_names)[:8]
+            reason = (
+                "扫描不完整，无法确认是否还有视频"
+                if not complete
+                else "源目录仍有视频文件"
+            )
             logger.info(
-                f"[{code_norm}] 源目录仍有视频文件，保留不删除：{nas_item}"
+                f"[{code_norm}] {reason}，保留不删除：{nas_item}"
                 + (f"（保留候选：{', '.join(kept)}）" if kept else "")
             )
         else:
-            # 3) 没有视频了 → 先删空目录，还不行才整体删（只剩广告 url/html 等杂物）
+            # 3) 确认没有视频了 → 只删「本次确实搬走」的那一个源文件，然后
+            #    仅在目录已空（或只剩隐藏杂物）时删目录。
+            #
+            #    不使用 shutil.rmtree 兜底：rmtree 是无条件递归删除，一旦扫描
+            #    与删除之间有新视频落地（下载器仍在写 / 别的整理任务并发），
+            #    它会被静默删掉。改为「逐个删已知搬走的文件 + 非递归检查目录
+            #    是否真空了」，真空才 rmdir。新出现的文件会让 rmdir 以
+            #    ENOTEMPTY 失败，从而被保留下来。
             source_removed = _cleanup_empty_dir(nas_item)
-            if not source_removed:
-                try:
-                    shutil.rmtree(nas_item)
-                    source_removed = True
-                    logger.info(f"[{code_norm}] 删除 NAS 源文件夹：{nas_item}")
-                except OSError as e:
-                    logger.warning(f"删除 NAS 源文件夹失败 {nas_item}：{e}")
 
     # 8) 触发 library scanner 更新索引（让前端的"本地已有"徽章立刻亮起）
     if on_library_change is not None:
