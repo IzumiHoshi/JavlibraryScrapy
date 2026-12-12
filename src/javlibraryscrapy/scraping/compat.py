@@ -13,8 +13,8 @@ scrapling 0.5.3 把 ``AsyncDynamicSession`` 改名为 ``AsyncStealthySession``�
 ``/doc/driver-verify``，``zh-CN`` 直接放行。所有浏览器会话默认带中文 locale，
 调用点就不必各自处理。
 
-注意：``AsyncBrowserSession`` 现在是工厂函数（不是类），调用方式
-``async with AsyncBrowserSession(...) as session`` 不变。
+实现上用「继承 + 默认参数」的子类，而不是工厂函数：``AsyncBrowserSession``
+仍然是类，``isinstance`` / 类型注解 / 静态检查都能正常识别。
 """
 
 from __future__ import annotations
@@ -31,10 +31,15 @@ _DEFAULT_LOCALE = "zh-CN"
 __all__ = ["AsyncBrowserSession", "session_class_name"]
 
 
-def AsyncBrowserSession(**kwargs: Any) -> Any:
-    """构造浏览器会话；默认 ``locale="zh-CN"``（JavBus 年龄门需要中文）。"""
-    kwargs.setdefault("locale", _DEFAULT_LOCALE)
-    return _BrowserSessionClass(**kwargs)
+class AsyncBrowserSession(_BrowserSessionClass):  # type: ignore[misc,valid-type]
+    """浏览器会话；默认 ``locale="zh-CN"``（JavBus 年龄门需要中文）。
+
+    显式传入 ``locale`` 时以调用方为准。
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        kwargs.setdefault("locale", _DEFAULT_LOCALE)
+        super().__init__(**kwargs)
 
 
 def session_class_name() -> str:

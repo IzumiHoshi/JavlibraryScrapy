@@ -1,44 +1,28 @@
-"""``scraping/compat.py`` 的会话工厂行为。
+"""``scraping/compat.py`` 的会话类行为。
 
 重点：默认注入 ``locale="zh-CN"`` —— JavBus（javbus.com 及其 .casa 镜像）
 按请求语言触发年龄门（en-US 会被 302 到 /doc/driver-verify，zh-CN 直接放行）。
-这里不启动真实浏览器，只验证参数注入。
+这里不启动真实浏览器（只构造会话对象），验证默认值与显式覆盖。
 """
 
 from javlibraryscrapy.scraping import compat
 
 
-def test_async_browser_session_injects_chinese_locale(monkeypatch):
-    captured = {}
-
-    def fake_ctor(**kwargs):
-        captured.update(kwargs)
-        return "session-stub"
-
-    monkeypatch.setattr(compat, "_BrowserSessionClass", fake_ctor)
-
-    session = compat.AsyncBrowserSession(load_dom=True, network_idle=True)
-
-    assert session == "session-stub"
-    assert captured["locale"] == "zh-CN"
-    assert captured["load_dom"] is True
-    assert captured["network_idle"] is True
+def test_async_browser_session_is_a_class():
+    base = compat._BrowserSessionClass
+    assert isinstance(compat.AsyncBrowserSession, type)
+    assert issubclass(compat.AsyncBrowserSession, base)
 
 
-def test_async_browser_session_keeps_explicit_locale(monkeypatch):
-    captured = {}
+def test_default_locale_is_chinese():
+    session = compat.AsyncBrowserSession(load_dom=True, headless=True)
+    assert session._config.locale == "zh-CN"
 
-    def fake_ctor(**kwargs):
-        captured.update(kwargs)
-        return "session-stub"
 
-    monkeypatch.setattr(compat, "_BrowserSessionClass", fake_ctor)
-
-    compat.AsyncBrowserSession(locale="en-US", headless=True)
-
-    assert captured["locale"] == "en-US"
-    assert captured["headless"] is True
+def test_explicit_locale_is_kept():
+    session = compat.AsyncBrowserSession(load_dom=True, locale="en-US")
+    assert session._config.locale == "en-US"
 
 
 def test_session_class_name_reports_real_class():
-    assert compat.session_class_name() in {"AsyncStealthySession", "AsyncDynamicSession"}
+    assert compat.session_class_name() == compat._BrowserSessionClass.__name__
