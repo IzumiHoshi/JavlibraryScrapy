@@ -4,7 +4,6 @@ __pycache__
 .venv
 temp/
 output/
-uv.lock
 
 # ---- Orca 工具本地状态 ----
 .orca/
