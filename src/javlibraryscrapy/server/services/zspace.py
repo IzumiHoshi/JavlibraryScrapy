@@ -23,7 +23,7 @@ import logging
 import os
 import re
 import time
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 import httpx
 
@@ -70,9 +70,33 @@ _COMPLETED_STATUS_CODES = frozenset({11, 12, 13, 14, 15, 16, 17})  # seeding / c
 # 30s 足够「在卡片上看到下载进度变化」，又不会把 NAS 摸死。
 _DOWNLOAD_CODES_CACHE_TTL = 30.0
 
+# 失败告警去重窗口：NAS 离线时 wanted 页每次 load() 都会失败，同一故障窗口
+# 内只记一条 warning，避免按请求量刷屏盖掉其它告警。成功一次即重置。
+_WARN_DEDUP_WINDOW = 300.0
+
 
 class ZSpaceError(RuntimeError):
     """调用 NAS 出错时抛出（包装 RuntimeError 让路由能区分）。"""
+
+
+class DownloadCodes(NamedTuple):
+    """``get_download_codes()`` 的返回值。
+
+    用 NamedTuple 而非裸元组：调用方按字段名访问，不再依赖位置/元数。
+    历史事故：该函数从 3 元组扩到 5 元组后，一处调用仍按 3 元解包，
+    抛 ValueError 又被 except 静默吞掉，导致 wanted 的状态计数恒为 0。
+    """
+
+    downloading: Set[str]
+    completed: Set[str]
+    progress: Dict[str, float]
+    unknown_status_codes: Set[str]
+    all_codes: Set[str]
+
+    @classmethod
+    def empty(cls) -> "DownloadCodes":
+        """未配置 / 不可用时的空集（前端据此不显示 NAS 徽章）。"""
+        return cls(set(), set(), {}, set(), set())
 
 
 def _config_signature(cfg: ZSpaceConfig) -> tuple:
@@ -96,8 +120,12 @@ class ZSpaceClient:
         self._sig: Optional[tuple] = None
         self._lock = asyncio.Lock()
         # 下载任务代码集缓存（30s），让 wanted 页频繁 load() 不会把 NAS 摸死
-        # 缓存内容：(timestamp, downloading, completed, progress, unknown_status, all_codes)
-        self._codes_cache: Optional[Tuple[float, Set[str], Set[str], Dict[str, float], Set[str], Set[str]]] = None
+        # 缓存内容：(timestamp, DownloadCodes)
+        self._codes_cache: Optional[Tuple[float, DownloadCodes]] = None
+        # 最近一次失败告警的时间戳（monotonic）。NAS 长时间离线时 wanted 页
+        # 每次 load() 都会失败，warning 会按请求量刷屏并盖掉真正有用的告警，
+        # 所以同一故障窗口内只记一次（见 :meth:`warn_failure_once`）。
+        self._last_failure_warned_at: Optional[float] = None
 
     # ------------------------------------------------------------------ #
     # 内部
@@ -235,15 +263,16 @@ class ZSpaceClient:
     # ------------------------------------------------------------------ #
     async def get_download_codes(
         self, *, force_refresh: bool = False
-    ) -> Tuple[Set[str], Set[str], Dict[str, float], Set[str], Set[str]]:
-        """返回 ``(downloading, completed, progress, unknown_status_codes, all_codes)``。
+    ) -> DownloadCodes:
+        """返回 :class:`DownloadCodes`（downloading / completed / progress /
+        unknown_status_codes / all_codes）。
 
         - 从 ``/downloader/list`` 拿原始任务列表
         - 用正则从 ``task.name`` 抽 car id（兼容大小写、与 - 分隔符无关）
         - 按 ``isFinished`` / ``completeSize+totalSize`` / ``status`` / ``progress``
           联合判定（多级 fallback，详见 :func:`_parse_download_codes`）
         - 30s 内存缓存；force_refresh=True 无视缓存（给用户手动刷新按钮用）
-        - ``downloading_progress``：downloading 集合里每车的进度（0-100 浮点）
+        - ``progress``：downloading 集合里每车的进度（0-100 浮点）
         - ``unknown_status_codes``：NAS 上能识别 car id 但状态字段缺失/无法判断
           的车（前端可显示 "在 NAS 上（其他设备）" 徽章，避免重复提交）
         - ``all_codes``：NAS 上所有可识别的 car id（downloading ∪ completed ∪ unknown）
@@ -258,31 +287,40 @@ class ZSpaceClient:
             and self._codes_cache is not None
             and (now - self._codes_cache[0]) < _DOWNLOAD_CODES_CACHE_TTL
         ):
-            return (
-                self._codes_cache[1],
-                self._codes_cache[2],
-                self._codes_cache[3],
-                self._codes_cache[4],
-                self._codes_cache[5],
-            )
+            return self._codes_cache[1]
 
         raw = await self.list_downloads()
-        (
-            downloading,
-            completed,
-            downloading_progress,
-            unknown_status_codes,
-            all_codes,
-        ) = _parse_download_codes(raw)
-        self._codes_cache = (
-            now, downloading, completed, downloading_progress, unknown_status_codes, all_codes
-        )
+        codes = _parse_download_codes(raw)
+        self._codes_cache = (now, codes)
+        # 成功一次就重置失败告警窗口：之后再失败会重新告警，不会被永久静音。
+        self._last_failure_warned_at = None
         logger.debug(
-            f"NAS 下载代码集刷新：downloading={len(downloading)}, "
-            f"completed={len(completed)}, unknown={len(unknown_status_codes)}, "
-            f"all={len(all_codes)}"
+            f"NAS 下载代码集刷新：downloading={len(codes.downloading)}, "
+            f"completed={len(codes.completed)}, unknown={len(codes.unknown_status_codes)}, "
+            f"all={len(codes.all_codes)}"
         )
-        return downloading, completed, downloading_progress, unknown_status_codes, all_codes
+        return codes
+
+    def warn_failure_once(self, logger: logging.Logger, message: str) -> None:
+        """同一故障窗口内只记一次失败告警，抑制「NAS 离线 + 页面狂刷」刷屏。
+
+        NAS 长时间不可用时，wanted 页每次 load() 都会走到降级分支。若每次都
+        ``logger.warning``，日志会被刷屏并盖掉真正有用的告警。策略：窗口
+        （``_WARN_DEDUP_WINDOW`` 秒）内只记一次；一旦成功拿到数据就重置
+        （见 :meth:`get_download_codes`），下次再失败会重新告警，不会永久静音。
+
+        「查询 + 标记」合并成一个方法，调用方就不必各自复制去重逻辑。窗口是
+        per-client 的：多个路由共用同一个 NAS 客户端时共享同一窗口（同一故障
+        原因，共享去重是期望行为）。
+        """
+        now = time.monotonic()
+        if (
+            self._last_failure_warned_at is not None
+            and (now - self._last_failure_warned_at) < _WARN_DEDUP_WINDOW
+        ):
+            return
+        self._last_failure_warned_at = now
+        logger.warning(message)
 
     def invalidate_download_codes_cache(self) -> None:
         """主动失效缓存。
@@ -294,13 +332,13 @@ class ZSpaceClient:
 
 def _parse_download_codes(
     raw: Dict[str, Any],
-) -> Tuple[Set[str], Set[str], Dict[str, float], Set[str], Set[str]]:
+) -> DownloadCodes:
     """从 ``/downloader/list`` 的响应里抽 car id，按状态分两组 + 下载进度。
 
-    返回 ``(downloading, completed, downloading_progress, unknown_status_codes, all_codes)``：
+    返回 :class:`DownloadCodes`：
     - ``downloading``: 还在下的车（含 isFinished=false 但 progress 已 99% 的）
     - ``completed``: 已完成/做种的车
-    - ``downloading_progress``: downloading 集合里每车 → 进度 0-100（completed 不进）
+    - ``progress``: ``downloading`` 集合里每车 → 进度 0-100（completed 不进）
     - ``unknown_status_codes``: NAS 上能识别 car id 但状态字段缺失/完全无法判断的车
       （如 status 字段缺、isFinished 缺、size 全 0、progress 解析失败）—— 提示前端
       "在 NAS 上但状态不明"，避免用户重复提交时误判为 "不存在"
@@ -459,7 +497,14 @@ def _parse_download_codes(
             unknown_status_codes.add(carid)
 
     all_codes = downloading | completed | unknown_status_codes
-    return downloading, completed, downloading_progress, unknown_status_codes, all_codes
+    # 按关键字构造：NamedTuple 字段顺序变了也不会像位置参数那样悄悄错位。
+    return DownloadCodes(
+        downloading=downloading,
+        completed=completed,
+        progress=downloading_progress,
+        unknown_status_codes=unknown_status_codes,
+        all_codes=all_codes,
+    )
 
 
 def _extract_carid(name: str) -> Optional[str]:

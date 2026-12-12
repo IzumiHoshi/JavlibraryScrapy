@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..services.zspace import ZSpaceClient, ZSpaceError
+from ..services.zspace import DownloadCodes, ZSpaceClient, ZSpaceError
 from ..services.zspace_config import ZSpaceConfigStore
 
 logger = logging.getLogger("gallery.zspace_routes")
@@ -82,18 +82,24 @@ class _DummyZSpaceClient:
     RSA 登录尝试**（登录失败抛 ZSpaceError 会被路由 except 兜底，但首次
     延迟好几秒 —— 未配置用户根本不该承受这个开销）。
 
-    只实现 status_filter 实际用到的 2 个方法，其它路由在未配置时会先 503
-    拒绝（看 /api/zspace/submit /downloads），永远走不到这个 dummy。
+    只实现 wanted 路由真正用到的 3 个方法（``get_download_codes`` /
+    ``invalidate_download_codes_cache`` / ``warn_failure_once``），其它路由
+    在未配置时会先 503 拒绝（看 /api/zspace/submit /downloads），永远走不到
+    这个 dummy。
     """
 
     async def get_download_codes(
         self, *, force_refresh: bool = False
-    ):
-        # 5 元组对应 (downloading, completed, progress, unknown_status_codes, all_codes)
-        return set(), set(), {}, set(), set()
+    ) -> DownloadCodes:
+        # 未配置 → 空集，不触发任何网络调用。
+        return DownloadCodes.empty()
 
     def invalidate_download_codes_cache(self) -> None:
         pass
+
+    def warn_failure_once(self, logger: logging.Logger, message: str) -> None:
+        """dummy 正常不会失败；万一走到这里仍记一条，不做去重。"""
+        logger.warning(message)
 
 
 def _get_or_create_client(request: Request) -> ZSpaceClient:
@@ -282,17 +288,17 @@ def register(app: FastAPI) -> None:
             #   前端用这个集合显示 "📡 在 NAS（其他设备）" 徽章 +
             #   用户重复提交时给友好提示。
             # all_codes：所有可识别 car id 的并集（调试用 + 兜底显示）。
-            (
-                downloading,
-                completed,
-                _progress,
-                unknown_status_codes,
-                all_codes,
-            ) = await client.get_download_codes(force_refresh=refresh)
+            codes = await client.get_download_codes(force_refresh=refresh)
+            downloading = codes.downloading
+            completed = codes.completed
+            _progress = codes.progress
+            unknown_status_codes = codes.unknown_status_codes
+            all_codes = codes.all_codes
         except ZSpaceError as e:
             # 单次 NAS 失败不应让整个 wanted 页 502 —— 降级为空集
             # （前端拿到空集 = 没 NAS 徽章，跟未配置一致）
-            logger.warning(f"获取 NAS 下载代码集失败：{e}")
+            # 同一故障窗口内只记一次，避免按请求量刷屏（去重逻辑在客户端）。
+            client.warn_failure_once(logger, f"获取 NAS 下载代码集失败：{e}")
             return {
                 "configured": True,
                 "downloading": [],
