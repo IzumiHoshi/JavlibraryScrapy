@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 import pytest
@@ -372,7 +373,12 @@ def test_iter_codes_returns_all_codes_in_release_date_order(wanted_service):
 # 用这个画进度条。覆盖关键字段名 + 边界。
 import sys as _sys
 _sys.path.insert(0, str(ROOT / "src")) if str(ROOT / "src") not in _sys.path else None
-from javlibraryscrapy.server.services.zspace import _parse_download_codes
+from javlibraryscrapy.server.services import zspace as zspace_module
+from javlibraryscrapy.server.services.zspace import (
+    DownloadCodes,
+    ZSpaceClient,
+    _parse_download_codes,
+)
 
 
 def test_parse_progress_from_percent_field():
@@ -384,7 +390,10 @@ def test_parse_progress_from_percent_field():
             ]
         }
     }
-    downloading, completed, progress, _, _ = _parse_download_codes(raw)
+    codes = _parse_download_codes(raw)
+    downloading, completed, progress = (
+        codes.downloading, codes.completed, codes.progress
+    )
     assert "ABF-340" in downloading
     assert progress["ABF-340"] == 42.5
 
@@ -400,7 +409,8 @@ def test_parse_progress_from_complete_total_bytes():
             ]
         }
     }
-    downloading, _, progress, _, _ = _parse_download_codes(raw)
+    codes = _parse_download_codes(raw)
+    downloading, progress = codes.downloading, codes.progress
     assert downloading == {"IPZZ-907"}
     assert progress["IPZZ-907"] == 50.0
 
@@ -415,7 +425,7 @@ def test_parse_progress_clamped_to_100():
             ]
         }
     }
-    _, _, progress, _, _ = _parse_download_codes(raw)
+    progress = _parse_download_codes(raw).progress
     assert progress["SNOS-999"] == 100.0
 
 
@@ -428,7 +438,7 @@ def test_parse_progress_missing_field_defaults_zero():
             ]
         }
     }
-    _, _, progress, _, _ = _parse_download_codes(raw)
+    progress = _parse_download_codes(raw).progress
     assert progress["MIBB-084"] == 0.0
 
 
@@ -442,7 +452,10 @@ def test_parse_completed_not_in_progress_dict():
             ]
         }
     }
-    downloading, completed, progress, _, _ = _parse_download_codes(raw)
+    codes = _parse_download_codes(raw)
+    downloading, completed, progress = (
+        codes.downloading, codes.completed, codes.progress
+    )
     assert downloading == {"DOWN-001"}
     assert completed == {"DONE-002"}
     assert "DOWN-001" in progress
@@ -458,7 +471,7 @@ def test_parse_isfinished_false_still_records_progress():
             ]
         }
     }
-    _, _, progress, _, _ = _parse_download_codes(raw)
+    progress = _parse_download_codes(raw).progress
     assert progress["PPPE-435"] == 99.7
 
 
@@ -484,7 +497,14 @@ def test_parse_complete_size_equals_total_size_classifies_completed():
             ]
         }
     }
-    downloading, completed, progress, unknown_status_codes, all_codes = _parse_download_codes(raw)
+    codes = _parse_download_codes(raw)
+    downloading, completed, progress, unknown_status_codes, all_codes = (
+        codes.downloading,
+        codes.completed,
+        codes.progress,
+        codes.unknown_status_codes,
+        codes.all_codes,
+    )
     assert "IPZZ-925" in completed
     assert "IPZZ-925" not in downloading
     assert "IPZZ-925" not in unknown_status_codes
@@ -509,7 +529,10 @@ def test_parse_complete_size_partial_classifies_downloading():
             ]
         }
     }
-    downloading, completed, progress, _, _ = _parse_download_codes(raw)
+    codes = _parse_download_codes(raw)
+    downloading, completed, progress = (
+        codes.downloading, codes.completed, codes.progress
+    )
     assert "DSOD-001" in downloading
     assert "DSOD-001" not in completed
     # 2.5/4.4 ≈ 56.8%
@@ -532,7 +555,13 @@ def test_parse_unknown_status_classified_as_unknown():
             ]
         }
     }
-    downloading, completed, _, unknown_status_codes, all_codes = _parse_download_codes(raw)
+    codes = _parse_download_codes(raw)
+    downloading, completed, unknown_status_codes, all_codes = (
+        codes.downloading,
+        codes.completed,
+        codes.unknown_status_codes,
+        codes.all_codes,
+    )
     assert "TEST-999" in unknown_status_codes
     assert "FOO-100" in unknown_status_codes
     assert "TEST-999" not in downloading
@@ -556,7 +585,13 @@ def test_parse_all_codes_is_union_of_other_sets():
             ]
         }
     }
-    downloading, completed, _, unknown_status_codes, all_codes = _parse_download_codes(raw)
+    codes = _parse_download_codes(raw)
+    downloading, completed, unknown_status_codes, all_codes = (
+        codes.downloading,
+        codes.completed,
+        codes.unknown_status_codes,
+        codes.all_codes,
+    )
     assert downloading == {"DL-001"}
     assert completed == {"CM-002"}
     assert unknown_status_codes == {"UN-003"}
@@ -575,10 +610,16 @@ def test_parse_unknown_status_codes_with_extended_status_codes():
             ]
         }
     }
-    downloading, completed, _, unknown_status_codes, _ = _parse_download_codes(raw)
+    codes = _parse_download_codes(raw)
+    downloading, completed, unknown_status_codes = (
+        codes.downloading,
+        codes.completed,
+        codes.unknown_status_codes,
+    )
     assert "STALL-001" in downloading
     assert "DONE-002" in completed
     assert unknown_status_codes == set()
+
 
 def test_download_codes_returns_named_fields():
     """返回值必须是 DownloadCodes，调用方按字段名访问而非位置。
@@ -588,8 +629,6 @@ def test_download_codes_returns_named_fields():
     「下载中 / 已下载」计数恒为 0。改成 NamedTuple 后按字段名访问，
     元数变化不再能悄悄破坏调用方。
     """
-    from javlibraryscrapy.server.services.zspace import DownloadCodes
-
     raw = {
         "data": {
             "list": [
@@ -610,16 +649,58 @@ def test_download_codes_returns_named_fields():
     assert empty.downloading == set() and empty.all_codes == set()
 
 
-def test_download_codes_field_access_after_signature_change():
-    """模拟「将来给 DownloadCodes 加字段」：按字段名取的调用方不受影响。"""
-    from javlibraryscrapy.server.services.zspace import DownloadCodes
+async def test_dummy_client_returns_empty_codes():
+    """未配置 zspace 时 wanted 走 _DummyZSpaceClient：必须直接返空 DownloadCodes。
 
-    codes = DownloadCodes(
-        downloading={"X-1"}, completed={"Y-2"}, progress={}, unknown_status_codes=set(), all_codes={"X-1", "Y-2"}
-    )
-    # 这正是 routes/wanted.py 现在的取法
-    nas_downloading = codes.downloading
-    nas_completed = codes.completed
-    nas_downloading_progress = codes.progress
-    assert nas_downloading == {"X-1"} and nas_completed == {"Y-2"}
-    assert nas_downloading_progress == {}
+    回归点：dummy 里的 DownloadCodes 导入曾写成 ``.services``（少一个点），
+    运行时抛 ModuleNotFoundError，被 wanted 路由的 except 吞掉 → 每个请求
+    都刷一条 warning（正是「失败告警去重」想消灭的刷屏）。
+    """
+    from javlibraryscrapy.server.routes.zspace import _DummyZSpaceClient
+
+    codes = await _DummyZSpaceClient().get_download_codes()
+    assert isinstance(codes, DownloadCodes)
+    assert codes == DownloadCodes.empty()
+
+
+class _RecordingLogger:
+    """warn_failure_once 只依赖 logger.warning(message) 这一个接口。"""
+
+    def __init__(self) -> None:
+        self.messages: list[str] = []
+
+    def warning(self, message: str) -> None:
+        self.messages.append(message)
+
+
+async def test_warn_failure_once_dedupes_and_resets_after_success(monkeypatch):
+    """同一故障窗口只告警一次；成功刷新后窗口重置，再失败会重新告警。"""
+    clock = {"now": 1000.0}
+    fake_time = types.SimpleNamespace(monotonic=lambda: clock["now"])
+    monkeypatch.setattr(zspace_module, "time", fake_time)
+
+    client = ZSpaceClient(lambda: None)  # 不触发 NAS：只测去重逻辑
+    logged = _RecordingLogger()
+
+    client.warn_failure_once(logged, "fail-1")
+    assert logged.messages == ["fail-1"]
+
+    clock["now"] += 100.0  # 仍在 300s 窗口内 → 静音
+    client.warn_failure_once(logged, "fail-2")
+    assert logged.messages == ["fail-1"]
+
+    clock["now"] += 250.0  # 累计 350s > 300s → 重新告警
+    client.warn_failure_once(logged, "fail-3")
+    assert logged.messages == ["fail-1", "fail-3"]
+
+    # 成功拿到数据 → 窗口重置（之后 300s 内再失败会立刻告警）
+    async def fake_list_downloads():
+        return {"data": {"list": []}}
+
+    monkeypatch.setattr(client, "list_downloads", fake_list_downloads)
+    codes = await client.get_download_codes()
+    assert codes == DownloadCodes.empty()
+
+    clock["now"] += 10.0
+    client.warn_failure_once(logged, "fail-4")
+    assert logged.messages == ["fail-1", "fail-3", "fail-4"]
