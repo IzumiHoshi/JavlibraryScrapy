@@ -84,8 +84,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--library-index",
-        default=str(ROOT / "output" / "library_index.json"),
-        help="本地库索引路径（默认 output/library_index.json）",
+        default=None,
+        help=(
+            "本地库索引路径（默认沿用 LIBRARY_INDEX；未设则 output/library_index.json）。"
+            "容器部署时把 LIBRARY_INDEX 指到持久目录，避免索引和临时文件混在 output/。"
+        ),
     )
     p.add_argument(
         "--no-rescan-on-startup",

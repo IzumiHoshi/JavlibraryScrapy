@@ -28,8 +28,13 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # ---------- 浏览器层 ----------
 # --with-deps 会 apt install chromium 需要的系统库（libnss3、libasound2 等）。
+# python:3.11-slim 自带库不全：playwright/patchright 的 node driver 在
+# `--with-deps` 执行之前就要先跑起来，而 node 启动要加载 libatomic.so.1，
+# 所以必须先单独补 libatomic1（否则 install 阶段直接 exit 127）。
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv run playwright install --with-deps chromium \
+    apt-get update \
+ && apt-get install -y --no-install-recommends libatomic1 \
+ && uv run playwright install --with-deps chromium \
  && uv run patchright install chromium \
  && rm -rf /var/lib/apt/lists/*
 
