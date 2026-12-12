@@ -1,0 +1,35 @@
+# 极空间 NAS 部署用 compose（x86_64 / linux-amd64）。
+#
+# 用法（两种都行）：
+#   1. 极空间 Docker 应用支持「项目 / Compose」导入时，把本目录整体拷到 NAS，
+#      复制 .env.example 为 .env 并改好路径/密码，然后导入本文件。
+#   2. 不支持 Compose 时，按 docs/deploy-nas-docker.md 的「手动建容器」步骤，
+#      用同样的镜像 / 端口 / 挂载 / 环境变量在界面上创建容器。
+#
+# 关键点：
+#   - 镜像来自 GHCR（CI 构建），NAS 需要能访问 ghcr.io；包若为 private，
+#     需要先在 NAS 的镜像仓库配置里加 ghcr.io + 只读 token。
+#   - JAV 库只读挂载；MostWanted / 下载目录可写（整理、刷新要写）。
+#   - 容器里 chromium 需要更大的 /dev/shm，否则渲染页面会随机崩。
+services:
+  gallery:
+    image: ${GALLERY_IMAGE:-ghcr.io/izumihoshi/javlibraryscrapy:latest}
+    container_name: javlibraryscrapy-gallery
+    restart: unless-stopped
+    ports:
+      - "${GALLERY_PORT:-8000}:8000"
+    env_file:
+      - .env
+    volumes:
+      # 本地影片库：画廊只扫描 + 读封面，只读挂载就够
+      - "${LIBRARY_HOST_PATH:?set LIBRARY_HOST_PATH in .env}:/data/JAV:ro"
+      # Most Wanted 数据根目录（javlibrary_movies.json、<CODE> <title>/ 都写这里）
+      - "${MOSTWANTED_HOST_PATH:?set MOSTWANTED_HOST_PATH in .env}:/data/MostWanted"
+      # NAS 下载目录（整理功能要枚举文件来匹配车牌，并移动文件）
+      - "${DOWNLOAD_HOST_PATH:?set DOWNLOAD_HOST_PATH in .env}:/data/UnScraper"
+      # 临时数据：日志、封面缓存、magnet scratch、library_index.json
+      - gallery-output:/app/output
+    shm_size: "1gb"
+
+volumes:
+  gallery-output:
