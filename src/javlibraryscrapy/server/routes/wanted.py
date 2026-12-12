@@ -629,17 +629,31 @@ def register(app: FastAPI) -> None:
         nas_downloading: set = set()
         nas_completed: set = set()
         nas_downloading_progress: dict = {}
+        # 跟 /api/zspace/* 路由共用同一个懒加载单例。直接 getattr 会
+        # 错过首次访问的初始化（app.state.zspace 在首个 /api/zspace/*
+        # 请求时才被创建），导致 wanted 列表上的 status_filter 永远是空集。
+        # 客户端创建放在 try 外：配置存储缺失属于编程错误，应直接暴露 500；
+        # 只有「拉取 NAS 数据失败」才降级为空集。否则 except 会引用未绑定的
+        # zspace_client，把 500 变成 UnboundLocalError。
+        from .zspace import _get_or_create_client
+        zspace_client = _get_or_create_client(request)
         try:
-            # 跟 /api/zspace/* 路由共用同一个懒加载单例。直接 getattr 会
-            # 错过首次访问的初始化（app.state.zspace 在首个 /api/zspace/*
-            # 请求时才被创建），导致 wanted 列表上的 status_filter 永远是空集。
-            from .zspace import _get_or_create_client
-            zspace_client = _get_or_create_client(request)
-            (nas_downloading, nas_completed, nas_downloading_progress) = (
-                await zspace_client.get_download_codes()
-            )
+            # get_download_codes() 返回 DownloadCodes（NamedTuple），按字段名取，
+            # 不再依赖位置/元数。历史 bug：它从 3 元扩到 5 元时，这里仍按 3 元
+            # 解包，抛 ValueError 被下面的 except 吞掉，导致 NAS 状态恒为空集、
+            # 「下载中/已下载」计数恒为 0。
+            codes = await zspace_client.get_download_codes()
+            nas_downloading = codes.downloading
+            nas_completed = codes.completed
+            nas_downloading_progress = codes.progress
         except Exception as e:  # noqa: BLE001
-            logger.debug(f"list_wanted: NAS codes 不可用 ({e})，按空集处理")
+            # NAS 长时间离线时 wanted 页每次 load() 都会失败，告警按请求量
+            # 刷屏会盖掉真正有用的告警 —— 同一故障窗口只记一次（去重在客户端）。
+            zspace_client.warn_failure_once(
+                logger,
+                f"list_wanted: NAS codes 不可用 ({type(e).__name__}: {e})，"
+                f"状态筛选降级为空集（下载中/已下载 计数将为 0）",
+            )
 
         # local_exists set（O(N)，in-memory library_index 扫描）。
         # 整理完的车牌 → 走 LibraryIndex.find_match 双向前缀匹配，
