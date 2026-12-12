@@ -89,11 +89,16 @@ class _DummyZSpaceClient:
     async def get_download_codes(
         self, *, force_refresh: bool = False
     ):
-        # 5 元组对应 (downloading, completed, progress, unknown_status_codes, all_codes)
-        return set(), set(), {}, set(), set()
+        # DownloadCodes 的 5 个字段全空。
+        from .services.zspace import DownloadCodes
+        return DownloadCodes.empty()
 
     def invalidate_download_codes_cache(self) -> None:
         pass
+
+    def should_log_failure(self) -> bool:
+        """dummy 不会失败，恒 True（实际不会走到）。"""
+        return True
 
 
 def _get_or_create_client(request: Request) -> ZSpaceClient:
@@ -282,17 +287,18 @@ def register(app: FastAPI) -> None:
             #   前端用这个集合显示 "📡 在 NAS（其他设备）" 徽章 +
             #   用户重复提交时给友好提示。
             # all_codes：所有可识别 car id 的并集（调试用 + 兜底显示）。
-            (
-                downloading,
-                completed,
-                _progress,
-                unknown_status_codes,
-                all_codes,
-            ) = await client.get_download_codes(force_refresh=refresh)
+            codes = await client.get_download_codes(force_refresh=refresh)
+            downloading = codes.downloading
+            completed = codes.completed
+            _progress = codes.progress
+            unknown_status_codes = codes.unknown_status_codes
+            all_codes = codes.all_codes
         except ZSpaceError as e:
             # 单次 NAS 失败不应让整个 wanted 页 502 —— 降级为空集
             # （前端拿到空集 = 没 NAS 徽章，跟未配置一致）
-            logger.warning(f"获取 NAS 下载代码集失败：{e}")
+            # 同一故障窗口内只记一次，避免按请求量刷屏。
+            if client.should_log_failure():
+                logger.warning(f"获取 NAS 下载代码集失败：{e}")
             return {
                 "configured": True,
                 "downloading": [],

@@ -579,3 +579,47 @@ def test_parse_unknown_status_codes_with_extended_status_codes():
     assert "STALL-001" in downloading
     assert "DONE-002" in completed
     assert unknown_status_codes == set()
+
+def test_download_codes_returns_named_fields():
+    """返回值必须是 DownloadCodes，调用方按字段名访问而非位置。
+
+    历史事故：get_download_codes() 从 3 元组扩到 5 元组后，routes/wanted.py
+    仍按 3 元解包，抛 ValueError 被 except 静默吞掉，导致 wanted 的
+    「下载中 / 已下载」计数恒为 0。改成 NamedTuple 后按字段名访问，
+    元数变化不再能悄悄破坏调用方。
+    """
+    from javlibraryscrapy.server.services.zspace import DownloadCodes
+
+    raw = {
+        "data": {
+            "list": [
+                {"name": "AAA-111 torrent", "status": 0, "progress": 10.0},
+                {"name": "BBB-222 torrent", "status": 13, "isFinished": True},
+            ]
+        }
+    }
+    codes = _parse_download_codes(raw)
+    assert isinstance(codes, DownloadCodes)
+    # 按名字取，不依赖位置
+    assert codes.downloading == {"AAA-111"}
+    assert codes.completed == {"BBB-222"}
+    assert codes.progress["AAA-111"] == 10.0
+    assert codes.all_codes == {"AAA-111", "BBB-222"}
+    # 空集构造器保持字段齐全
+    empty = DownloadCodes.empty()
+    assert empty.downloading == set() and empty.all_codes == set()
+
+
+def test_download_codes_field_access_after_signature_change():
+    """模拟「将来给 DownloadCodes 加字段」：按字段名取的调用方不受影响。"""
+    from javlibraryscrapy.server.services.zspace import DownloadCodes
+
+    codes = DownloadCodes(
+        downloading={"X-1"}, completed={"Y-2"}, progress={}, unknown_status_codes=set(), all_codes={"X-1", "Y-2"}
+    )
+    # 这正是 routes/wanted.py 现在的取法
+    nas_downloading = codes.downloading
+    nas_completed = codes.completed
+    nas_downloading_progress = codes.progress
+    assert nas_downloading == {"X-1"} and nas_completed == {"Y-2"}
+    assert nas_downloading_progress == {}
