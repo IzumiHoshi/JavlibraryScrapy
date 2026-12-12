@@ -51,13 +51,15 @@ GitHub Actions ──build linux/amd64──▶ GHCR（ghcr.io/izumihoshi/javlib
 
 ### 方式 B：手动建容器（Docker 界面不支持 Compose 时）
 
-1. **镜像**：拉取 `ghcr.io/izumihoshi/javlibraryscrapy:latest`（私有包需配仓库凭据）。
+1. **镜像**：正式版拉 `ghcr.io/izumihoshi/javlibraryscrapy:latest`；**合并前试跑请显式改成
+   `ghcr.io/izumihoshi/javlibraryscrapy:ci-docker-ghcr-nas`（或对应 `sha-` 标签）**，
+   否则 `.env.example` 里的 `:latest` 会拿到旧 main 镜像。私有包需配仓库凭据。
 2. **端口**：容器 `8000` → 宿主 `8000`。
 3. **文件夹映射**（容器内路径写死，别改）：
 
    | NAS 路径 | 容器内路径 | 权限 |
    | --- | --- | --- |
-   | `…/Private/JAV` | `/data/JAV` | 只读 |
+   | `…/Private/JAV` | `/data/JAV` | 读写（整理会把元数据/视频写进 `<LIBRARY_ROOT>/<YYYY-MM>/`） |
    | `…/Private/MostWanted` | `/data/MostWanted` | 读写 |
    | `…/Private/UnScraper` | `/data/UnScraper` | 读写 |
 
@@ -86,7 +88,8 @@ curl -s -o /dev/null -w '%{http_code}\n' 'http://192.168.0.47:8000/api/wanted?si
 浏览器打开 `http://192.168.0.47:8000`：
 
 - **wanted 页**能看到卡片、NAS 徽章（`/api/zspace/codes` 正常）。
-- **library 页**第一次会自动扫描（索引在容器卷 `/app/output/library_index.json`，与 Windows 那份互不影响）；
+- **library 页**第一次会自动扫描（索引在 `/data/MostWanted/library_index.json`，由 `LIBRARY_INDEX`
+  指定 —— `/app/output` 只放日志/缓存/scratch；与 Windows 那份索引互不影响）；
   也可以点「刷新库」手动触发。扫描出的路径是容器内路径（`/data/JAV/...`），这是正常的。
 - 点一部车的「抓磁力」能成功 → 说明容器里 chromium 正常。
 - 若 wanted 页 500 / 日志里出现 `ModuleNotFoundError: …routes.services`，说明镜像不是最新代码
@@ -98,26 +101,42 @@ curl -s -o /dev/null -w '%{http_code}\n' 'http://192.168.0.47:8000/api/wanted?si
 - 刷新 wanted、抓单个车牌的磁力：容器内 chromium 要能访问 JAVBus/JAVLibrary。
   大陆网络下通常需要代理，而容器里 **不能写 `127.0.0.1`**（那是容器自己）。
   代理跑在局域网某台机器上时，把 `PROXY` 写成 `http://<那台机器的内网IP>:10808`，
-  并打开 `PROXY_JAVBUS_ENABLED=true`（JAVBus 也走代理）。
-- 探活方式：
+  并按需打开**两个**开关：`PROXY_JAVBUS_ENABLED=true`（JAVBus 详情/磁力/封面代理）
+  和 `PROXY_JAVLIBRARY_ENABLED=true`（刷新流程第一步抓 JAVLibrary 列表）。
+  只开 JAVBus 那个的话，刷新会从 JAVLibrary 直连开始，照样失败。
+- 代理是否生效的探活（显式走 `PROXY`，别用裸 `urlopen` —— 它只测直连）：
 
   ```bash
-  docker exec javlibraryscrapy-gallery python -c "import urllib.request; print(urllib.request.urlopen('https://www.javbus.com', timeout=10).status)"
+  docker exec -e P=http://192.168.0.116:10808 javlibraryscrapy-gallery \
+    python -c "import os,urllib.request as u; op=u.build_opener(u.ProxyHandler({'http':os.environ['P'],'https':os.environ['P']})); print(op.open('https://www.javbus.com', timeout=10).status)"
   ```
 
-  不通就说明容器出网有问题，先解决网络再点刷新。
+  不通就说明容器到代理或代理到外网有问题，先解决网络再点刷新。
 
 ## 5. 升级与回滚
 
 - 升级：NAS 上重新 `pull` 新 `:latest`（或某个 `sha-` / `:v*` 标签）→ 重建容器（数据卷保留）。
 - 回滚：用之前的 `sha-<短哈希>` 标签重建容器即可。
-- 容器里的持久化只有 `gallery-output` 卷（`library_index.json`、日志、封面缓存）；
-  业务数据都在 NAS 挂载的 `MostWanted` / `UnScraper` 目录里，重建容器不会丢。
+- `gallery-output` 卷只放临时数据（日志、封面缓存、magnet scratch）；索引在
+  `/data/MostWanted/library_index.json`，业务数据都在 NAS 挂载目录，重建容器不会丢。
 
-## 6. 已知限制
+## 6. 安全（重要）
+
+画廊**没有任何鉴权**（仓库里的 Windows 版也一样）。只要能访问 8000 端口，就能读元数据，
+并调用 `/api/wanted/{carid}/delete?confirm=true`、`/organize`、`/api/zspace/submit`
+来删除/移动 NAS 文件或往 NAS 下载器提交任务。
+
+- 只放在可信内网：**不要**做端口转发、不要暴露到公网；远程访问用 Tailscale/ZeroTier 之类的组网，
+  或在前面加一层带鉴权的反向代理。
+- 能进一步收紧的话：在极空间 Docker 里把端口映射绑定到内网接口（界面支持时），
+  或干脆不发布端口、只让同机服务访问。
+- `/api/cover?url=` 会在服务端请求任意 URL 并回传内容，是既有功能自带的 SSRF 面；
+  不要把 8000 端口开放给不可信终端。
+
+## 7. 已知限制
 
 - 容器以 root 运行（需要读 NAS 上属主复杂的文件）；Playwright 默认会加 `--no-sandbox`，
-  所以 chromium 可用，但请不要把容器暴露到公网。
+  所以 chromium 可用，但请遵守上一节的安全限制。
 - wanted 的「整理 / 删除」会直接动 NAS 上的文件；建议只给可信网络访问（局域网 / Tailscale）。
 - 镜像约 1.2–1.8 GB（含 chromium），极空间 Docker 存储池要留够空间。
 - 极空间 Docker 界面版本不同，字段位置可能略有差异；以本文的「映射表 + 环境变量清单」为准。

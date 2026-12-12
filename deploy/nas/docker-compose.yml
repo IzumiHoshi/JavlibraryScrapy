@@ -21,8 +21,9 @@ services:
     env_file:
       - .env
     volumes:
-      # 本地影片库：画廊只扫描 + 读封面，只读挂载就够
-      - "${LIBRARY_HOST_PATH:?set LIBRARY_HOST_PATH in .env}:/data/JAV:ro"
+      # 本地影片库：画廊平时只扫描 + 读封面，但「整理」会把元数据和视频
+      # 复制/移动到 <LIBRARY_ROOT>/<YYYY-MM>/ 下，所以这里必须可写。
+      - "${LIBRARY_HOST_PATH:?set LIBRARY_HOST_PATH in .env}:/data/JAV"
       # Most Wanted 数据根目录（javlibrary_movies.json、<CODE> <title>/ 都写这里）
       - "${MOSTWANTED_HOST_PATH:?set MOSTWANTED_HOST_PATH in .env}:/data/MostWanted"
       # NAS 下载目录（整理功能要枚举文件来匹配车牌，并移动文件）
