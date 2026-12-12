@@ -391,9 +391,7 @@ def test_parse_progress_from_percent_field():
         }
     }
     codes = _parse_download_codes(raw)
-    downloading, completed, progress = (
-        codes.downloading, codes.completed, codes.progress
-    )
+    downloading, progress = codes.downloading, codes.progress
     assert "ABF-340" in downloading
     assert progress["ABF-340"] == 42.5
 
@@ -498,10 +496,9 @@ def test_parse_complete_size_equals_total_size_classifies_completed():
         }
     }
     codes = _parse_download_codes(raw)
-    downloading, completed, progress, unknown_status_codes, all_codes = (
+    downloading, completed, unknown_status_codes, all_codes = (
         codes.downloading,
         codes.completed,
-        codes.progress,
         codes.unknown_status_codes,
         codes.all_codes,
     )
