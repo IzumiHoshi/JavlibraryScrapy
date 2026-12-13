@@ -447,14 +447,6 @@ def _split_videos_by_code(
         for cid in _carids_in_name(v.name)
         if _norm_carid(cid) != target
     }
-    # 单个下载文件本身可能包含多个车牌（如 ABC-123_XYZ-456.mp4）：匹配文件里
-    # 出现的其它车牌也要提示 —— 否则「按本车整理」会把整包内容都搬走而用户不知情。
-    other_raw |= {
-        cid
-        for v in matching
-        for cid in _carids_in_name(v.name)
-        if _norm_carid(cid) != target
-    }
     # 同一部车可能同时被识别成 ABC-123 / ABC123，按规范化去重后只展示一个
     other_by_norm: Dict[str, str] = {}
     for cid in sorted(other_raw):
@@ -475,11 +467,9 @@ def _multi_code_warning(
     code_norm: str,
     other_codes: List[str],
     *,
-    src_was_dir: bool,
-    moved: bool,
     other_videos: List[Path],
 ) -> Optional[str]:
-    """多车牌场景的 warning：说明哪些还留在下载目录、哪些随文件移走了。"""
+    """下载文件夹里还有其它车牌的文件时的 warning（单个文件只属于一个车牌）。"""
     if not other_codes:
         return None
     codes = ", ".join(other_codes)
@@ -488,19 +478,9 @@ def _multi_code_warning(
             f"下载项里还包含其它车牌：{codes}；只搬走 {code_norm} 的视频，"
             f"其余文件保留在下载目录"
         )
-    if moved:
-        if src_was_dir:
-            return (
-                f"下载项里还包含其它车牌：{codes}；对应视频已随本次整理移走，"
-                f"无法再从原下载项整理"
-            )
-        return (
-            f"该下载文件本身包含多个车牌：{codes}；已按 {code_norm} 整理，"
-            f"文件已移走，其它车牌无法再从它整理"
-        )
     return (
-        f"下载文件包含多个车牌：{codes}；本次未搬走该文件（目标已存在或搬移失败），"
-        f"其它车牌仍可从该文件整理"
+        f"下载项里发现其它车牌：{codes}；它们不在本次可搬移的候选里，"
+        f"未搬任何其它文件"
     )
 
 
@@ -1546,22 +1526,11 @@ def organize_movie(
                 ext = v.suffix.lower()
                 dst_name = f"{code_norm} {safe_title}{ext}"
                 _add_plan(f"[move+rename] {v.name} -> {dest_dir / dst_name}")
-                if other_codes:
-                    if src_was_dir and other_videos:
-                        _add_plan(
-                            f"[warn] 下载项里还有其它车牌：{', '.join(other_codes)}；"
-                            f"实际只搬走本车视频，其余文件保留"
-                        )
-                    elif src_was_dir:
-                        _add_plan(
-                            f"[warn] 该视频本身含其它车牌：{', '.join(other_codes)}；"
-                            f"实际整理会把它移走，其它车牌无法再从原下载项整理"
-                        )
-                    else:
-                        _add_plan(
-                            f"[warn] 该文件包含多个车牌：{', '.join(other_codes)}；"
-                            f"实际整理会移走该文件，其它车牌将无法再从它整理"
-                        )
+                if other_codes and other_videos:
+                    _add_plan(
+                        f"[warn] 下载项里还有其它车牌：{', '.join(other_codes)}；"
+                        f"实际只搬走本车视频，其余文件保留"
+                    )
                 for extra in videos[1:]:
                     _add_plan(f"[skip] {extra.name}  (not_primary)")
                 if src_was_dir:
@@ -1610,24 +1579,8 @@ def organize_movie(
             # 多车牌下载包：本车候选被搬走，其它车候选保留
             "other_codes": other_codes,
             "other_code_videos": [v.name for v in other_videos],
-            # 预览也把「单文件多车牌 / 范围命名」的限制说清楚
-            "warning": (
-                (
-                    f"该下载文件本身包含多个车牌：{', '.join(other_codes)}；"
-                    f"实际整理会移走该文件，其它车牌将无法再从它整理"
-                )
-                if nas_item is not None and other_codes and not nas_item.is_dir()
-                else (
-                    _multi_code_warning(
-                        code_norm,
-                        other_codes,
-                        src_was_dir=bool(nas_item is not None and nas_item.is_dir()),
-                        moved=True,
-                        other_videos=other_videos,
-                    )
-                    if other_codes
-                    else None
-                )
+            "warning": _multi_code_warning(
+                code_norm, other_codes, other_videos=other_videos
             ),
             "error": None,
             "dry_run": True,
@@ -1907,11 +1860,7 @@ def organize_movie(
         "other_codes": other_codes,
         "other_code_videos": [v.name for v in other_videos],
         "warning": _multi_code_warning(
-            code_norm,
-            other_codes,
-            src_was_dir=src_was_dir,
-            moved=bool(move_stats["moved"]),
-            other_videos=other_videos,
+            code_norm, other_codes, other_videos=other_videos
         ),
         "error": None,
         "dry_run": dry_run,
