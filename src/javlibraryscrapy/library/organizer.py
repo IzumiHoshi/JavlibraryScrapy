@@ -51,16 +51,23 @@ logger = logging.getLogger("library_organizer")
 _VIDEO_EXTS = VIDEO_EXTENSIONS
 
 # 文件名里「像车牌」的片段（ABC-123 / T28-001 / 20ID-020 / ABP-12345；
-# 兼容 . _ 空格分隔；也接受 normalize_carid 允许的单字母前缀 / 任意位后缀）。
-# 「一个下载文件夹里有多个车牌」时靠它区分本车视频和其它车视频，避免搬错片。
+# 兼容 . _ 分隔；也接受 normalize_carid 允许的单字母前缀 / 任意位后缀）。
+# 不用空格作分隔符：站点名前缀（madoubt.com 239929.xyz）会被误判成 COM-239929。
 _CARID_TOKEN_RE = re.compile(
-    r"(?<![A-Z0-9])([A-Z]{1,10}\d*|\d{2,4}[A-Z]{2,})[-_. ]([0-9]{1,8})(?![0-9])",
+    r"(?<![A-Z0-9])([A-Z]{1,10}\d*|\d{2,4}[A-Z]{2,})[-_.]([0-9]{1,8})(?![0-9])",
     re.IGNORECASE,
 )
 
 # 无分隔符写法（IPZZ907 / SNOS458）：normalize_carid 也接受这种格式。
+# 后缀要求 3 位以上：画质/游戏标签（PLUS18GAMES、x264）不会被误认。
 _COMPACT_CARID_RE = re.compile(
-    r"(?<![A-Z0-9])([A-Z]{2,6})([0-9]{2,6})(?![0-9])",
+    r"(?<![A-Z0-9])([A-Z]{2,6})([0-9]{3,6})(?![0-9])",
+    re.IGNORECASE,
+)
+
+# 范围写法：ABF-375~377 / ABF-375～377（一个下载项/文件覆盖多部片子）
+_RANGE_RE = re.compile(
+    r"(?<![A-Z0-9])([A-Z]{1,10}\d*|\d{2,4}[A-Z]{2,})[-_.]([0-9]{1,6})[~～]([0-9]{1,6})(?![0-9])",
     re.IGNORECASE,
 )
 
@@ -317,7 +324,26 @@ def _carids_in_name(name: str) -> set:
         # 紧跟 .com. / .xyz@ 等 → 站点名前缀，不是车牌
         if _SITE_NAME_SUFFIX_RE.match(upper[m.end():m.end() + 6]):
             continue
+        # 站点标签形如 @SIS001@ → 两翼都是 @，不当作车牌
+        start = m.start()
+        if start > 0 and upper[start - 1] == "@" and upper[m.end():m.end() + 1] == "@":
+            continue
         out.add(f"{prefix}-{digits}")
+
+    # 范围写法（ABF-375~377）展开成 375/376/377，便于按其中任意一部整理
+    for m in _RANGE_RE.finditer(upper):
+        prefix, lo_s, hi_s = m.group(1), m.group(2), m.group(3)
+        if prefix in _CARID_FALSE_PREFIXES:
+            continue
+        lo, hi = int(lo_s), int(hi_s)
+        if lo > hi:
+            lo, hi = hi, lo
+        if hi - lo > 99:
+            # 跨度太大不像「一包几部」，忽略以免误判
+            continue
+        width = max(len(lo_s), len(hi_s))
+        for n in range(lo, hi + 1):
+            out.add(f"{prefix}-{str(n).zfill(width)}")
 
     return out
 
@@ -362,6 +388,14 @@ def _split_videos_by_code(
     other_raw = {
         cid
         for v in others
+        for cid in _carids_in_name(v.name)
+        if _norm_carid(cid) != target
+    }
+    # 单个下载文件本身可能包含多个车牌（如 ABC-123_XYZ-456.mp4）：匹配文件里
+    # 出现的其它车牌也要提示 —— 否则「按本车整理」会把整包内容都搬走而用户不知情。
+    other_raw |= {
+        cid
+        for v in matching
         for cid in _carids_in_name(v.name)
         if _norm_carid(cid) != target
     }
@@ -1733,8 +1767,15 @@ def organize_movie(
                 f"下载项里还包含其它车牌：{', '.join(other_codes)}；"
                 f"只搬走 {code_norm} 的视频，其余文件保留在下载目录"
             )
-            if other_codes
-            else None
+            if other_codes and src_was_dir
+            else (
+                (
+                    f"该下载文件本身包含多个车牌：{', '.join(other_codes)}；"
+                    f"已按 {code_norm} 整理，文件已移走，其它车牌无法再从它整理"
+                )
+                if other_codes
+                else None
+            )
         ),
         "error": None,
         "dry_run": dry_run,

@@ -174,7 +174,91 @@ def test_compact_codes_are_recognized_but_site_prefixes_are_not():
     assert og._video_matches_code("SNOS458.mp4", "SNOS-458") is True
     # 站点名前缀（hhd800.com@...）不是车牌
     assert og._carids_in_name("hhd800.com@video.mp4") == set()
-    assert og._carids_in_name("hhd800.com@XYZ456.mp4") == {"XYZ-456"}
+    assert og._carids_in_name("hhd800.com@XYZ-456.mp4") == {"XYZ-456"}
+
+
+def test_range_names_expand_to_member_codes():
+    # 一个下载项覆盖 375~377：任意一部都能匹配到它
+    assert og._carids_in_name("ABF-375~377") == {"ABF-375", "ABF-376", "ABF-377"}
+    assert og._carids_in_name("ABF-375～377.mp4") == {"ABF-375", "ABF-376", "ABF-377"}
+    assert og._name_matches("ABF-375~377", "ABF-376") is True
+    # 跨度离谱的不展开（避免把 "ABC-1-9999" 当范围）
+    assert "ABC-9999" not in og._carids_in_name("ABC-1~9999")
+
+
+def test_site_names_do_not_produce_fake_codes():
+    # madoubt.com 239929.xyz 这类站点名不能变成 COM-239929
+    assert og._carids_in_name("madoubt.com 239929.xyz ABF-376") == {"ABF-376"}
+    # @SIS001@ 站点标签不能变成 SIS-001
+    assert og._carids_in_name("@SIS001@HSODA-003") == {"HSODA-003"}
+    # 游戏/画质标签
+    assert og._carids_in_name("PLUS18GAMES.mp4") == set()
+
+
+def test_single_file_with_multiple_codes_is_organizable(tmp_path, monkeypatch):
+    """下载项本身是「一个文件、文件名含多个车牌」时也要能按本车整理。"""
+    monkeypatch.setattr(og, "_MIN_VIDEO_BYTES", 1)
+    monkeypatch.setattr(og, "_STABILITY_WINDOW_SEC", 0)
+
+    f = tmp_path / "ABC-123_XYZ-456.mp4"
+    f.write_bytes(b"x" * 10)
+
+    item, selected, others, other_codes, _ = og._pick_download_for_code(
+        tmp_path, "ABC-123"
+    )
+
+    assert item == f
+    assert selected == [f]
+    assert other_codes == ["XYZ-456"]
+
+
+def test_single_range_file_matches_intermediate_code(tmp_path, monkeypatch):
+    """单个文件用范围命名（ABC-123~125.mp4）时，中间车牌 124 也能匹配。"""
+    monkeypatch.setattr(og, "_MIN_VIDEO_BYTES", 1)
+    monkeypatch.setattr(og, "_STABILITY_WINDOW_SEC", 0)
+
+    f = tmp_path / "ABC-123~125.mp4"
+    f.write_bytes(b"x" * 10)
+
+    item, selected, _, other_codes, _ = og._pick_download_for_code(tmp_path, "ABC-124")
+
+    assert item == f
+    assert selected == [f]
+    assert other_codes == ["ABC-123", "ABC-125"]
+
+
+def test_organize_single_file_with_multiple_codes_end_to_end(tmp_path, monkeypatch):
+    """端到端：单个文件含多个车牌时，按本车整理并提示「文件本身含多车牌」。"""
+    monkeypatch.setattr(og, "_MIN_VIDEO_BYTES", 1)
+    monkeypatch.setattr(og, "_STABILITY_WINDOW_SEC", 0)
+
+    mw_root = tmp_path / "MostWanted"
+    lib_root = tmp_path / "JAV"
+    nas_root = tmp_path / "UnScraper"
+    for d in (mw_root, lib_root, nas_root):
+        d.mkdir()
+
+    wanted_dir = mw_root / "ABC-123 标题"
+    wanted_dir.mkdir()
+    (wanted_dir / "movie.nfo").write_text(
+        "<movie><title>标题</title><premiered>2026-12-01</premiered></movie>",
+        encoding="utf-8",
+    )
+
+    src = nas_root / "ABC-123_XYZ-456.mp4"
+    payload = b"multi-code-file"
+    src.write_bytes(payload)
+
+    result = og.organize_movie("ABC-123", mw_root, lib_root, nas_root)
+
+    assert result["ok"] is True
+    assert result["videos_moved"] == 1
+    assert result["other_codes"] == ["XYZ-456"]
+    assert "文件本身包含多个车牌" in (result["warning"] or "")
+
+    dest = lib_root / "2026-12" / "ABC-123 标题" / "ABC-123 标题.mp4"
+    assert dest.read_bytes() == payload
+    assert not src.exists()
 
 
 def test_carid_normalization_strips_leading_zeros():
