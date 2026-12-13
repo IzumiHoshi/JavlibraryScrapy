@@ -420,3 +420,29 @@ def test_multi_code_warning_for_remaining_files():
     assert msg is not None
     assert "只搬走 ABC-123 的视频" in msg
     assert "保留在下载目录" in msg
+
+def test_range_named_file_is_not_multi_code(tmp_path, monkeypatch):
+    """范围写法只用于文件夹；单个文件不按范围匹配多个车牌。"""
+    monkeypatch.setattr(og, "_MIN_VIDEO_BYTES", 1)
+    monkeypatch.setattr(og, "_STABILITY_WINDOW_SEC", 0)
+
+    f = tmp_path / "ABC-123~125.mp4"
+    f.write_bytes(b"x" * 10)
+
+    assert og._name_matches("ABC-123~125.mp4", "ABC-125", expand_ranges=False) is False
+    assert og._name_matches("ABC-123~125", "ABC-125", expand_ranges=True) is True
+
+    item, selected, *_ = og._pick_download_for_code(tmp_path, "ABC-125")
+    assert item is None
+    assert selected == []
+
+
+def test_multi_code_warning_when_target_not_moved():
+    msg = og._multi_code_warning(
+        "ABC-123",
+        ["XYZ-456"],
+        other_videos=[Path("XYZ-456.mp4")],
+        moved=False,
+    )
+    assert msg is not None
+    assert "本次未搬走 ABC-123 的视频" in msg
