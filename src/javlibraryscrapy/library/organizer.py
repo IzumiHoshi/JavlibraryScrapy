@@ -25,10 +25,12 @@
 """
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import re
 import shutil
+import stat
 import time
 import uuid
 from datetime import datetime
@@ -879,6 +881,118 @@ def _ensure_fanart_and_poster(dst_dir: Path, out: Dict[str, int]) -> None:
             logger.warning(f"派生 poster 失败 {fanart}: {e}")
 
 
+def _is_symlink(path: Path) -> bool:
+    """``path`` 自身是否是符号链接（不跟随）。"""
+    try:
+        return stat.S_ISLNK(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
+def _copy_nofollow(src: Path, tmp: Path, expected_size: int) -> None:
+    """把 ``src`` 复制到 ``tmp``，**不跟随符号链接**，并校验源在复制期间未变化。
+
+    选片与复制之间，下载目录里的文件可能被下载器继续写入、或被替换成指向
+    下载项之外的符号链接。这里用 ``O_NOFOLLOW`` 打开 fd（再用 fstat 挡一次
+    symlink），复制后比对源文件大小 —— 任何变化都报错并保留源文件，绝不
+    复制一个「半截」视频后把源删掉。
+    """
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd: Optional[int] = os.open(str(src), flags)
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, f"源文件是符号链接，拒绝复制：{src}")
+        with os.fdopen(fd, "rb") as fsrc:
+            fd = None  # 交给 fdopen 关闭
+            with open(tmp, "wb") as fdst:
+                shutil.copyfileobj(fsrc, fdst, length=1024 * 1024)
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    try:
+        current = src.lstat()
+    except OSError as e:
+        raise OSError(
+            getattr(e, "errno", None) or errno.EIO, f"复制后源文件不可读：{src}"
+        ) from e
+    if stat.S_ISLNK(current.st_mode) or current.st_size != expected_size:
+        raise OSError(
+            errno.EIO,
+            f"复制过程中源文件发生变化（期望 {expected_size} bytes，实际 {current.st_size}），"
+            f"已保留源文件",
+        )
+    if tmp.stat().st_size != expected_size:
+        raise OSError(
+            errno.EIO,
+            f"复制后大小不匹配（{tmp.stat().st_size} != {expected_size}），已保留源文件",
+        )
+
+
+def _install_noclobber(tmp: Path, dst: Path) -> None:
+    """把 ``tmp`` 安装到 ``dst``，且**绝不覆盖**已存在的 dst。
+
+    优先硬链接（原子；EEXIST 即表示并发写入者已落位）。文件系统不支持硬
+    链接时退回「独占创建 + 复制」——仍然不会覆盖别人的文件。
+    """
+    try:
+        os.link(tmp, dst)
+        return
+    except FileExistsError:
+        raise
+    except OSError:
+        pass
+
+    try:
+        out_fd: Optional[int] = os.open(
+            str(dst), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        )
+    except FileExistsError:
+        raise
+    try:
+        with os.fdopen(out_fd, "wb") as out:
+            out_fd = None
+            with open(tmp, "rb") as inp:
+                shutil.copyfileobj(inp, out, length=1024 * 1024)
+        shutil.copystat(tmp, dst)
+    finally:
+        if out_fd is not None:
+            try:
+                os.close(out_fd)
+            except OSError:
+                pass
+
+
+def _remove_source_after_copy(src: Path, dst: Path, expected_size: int) -> None:
+    """落位后删源；删之前再确认源没有被继续写入。
+
+    若源在复制/落位期间发生变化（下载器仍在写），撤销刚落位的不完整 dst
+    并报错，保留源文件等下次重试。
+    """
+    try:
+        current = src.lstat()
+    except OSError:
+        return  # 源已经不在了（并发删除），无需再删
+    if stat.S_ISLNK(current.st_mode) or current.st_size != expected_size:
+        try:
+            dst.unlink()
+        except OSError:
+            pass
+        raise OSError(
+            errno.EIO,
+            f"源文件在落位期间继续变化（期望 {expected_size} bytes，实际 {current.st_size}），"
+            f"已撤销目标并保留源文件",
+        )
+    try:
+        src.unlink()
+    except OSError as e:
+        raise OSError(getattr(e, "errno", None) or errno.EIO, f"删除源文件失败：{e}") from e
+
+
 def _move_videos(
     videos: List[Path],
     code: str,
@@ -887,14 +1001,16 @@ def _move_videos(
 ) -> Dict[str, Any]:
     """把视频文件移到 ``dst_dir`` 并重命名为 ``<CARID> <title>.<ext>``。
 
-    **只搬第一个（已按体积排序的最大正片）** —— 这是修复的核心。
-    历史 bug：对所有候选用同一个目标文件名，枚举顺序靠前的广告片先占位，
-    真片被当成重复跳过（库中留存 11.6 MB 广告片就是这条路径）。
+    只搬第一个（已按体积排序的最大正片）；其余候选不搬、不删源。
 
-    其余候选不搬走、不删源，留在 NAS 由原有清理流程处理；它们会记进
-    ``skipped`` 便于前端/日志审计。
+    移动策略（按安全优先级）：
+    1. 目标已存在 → 跳过，**绝不覆盖**；若源与目标同大小，顺手清掉源（上次
+       「落位成功但删源失败」留下的重复副本）。
+    2. 同盘 → 硬链接落位（原子、EEXIST 不覆盖）后删源。
+    3. 跨盘 / 不支持硬链接 → 不跟随符号链接地复制到临时文件，校验源大小
+       未变，再独占安装到目标，最后确认后才删源。
+    4. 复制失败 / 源在复制期间被继续写入 → 保留源、撤销目标，记录 errors。
 
-    同名文件已存在 → 跳过（保留旧的，可能是用户的其他版本）。
     返回：
       {
         "moved":     [{"src": "...", "dst": "..."}, ...],   # 至多 1 条
@@ -905,64 +1021,78 @@ def _move_videos(
     out: Dict[str, Any] = {"moved": [], "skipped": [], "errors": []}
     dst_dir.mkdir(parents=True, exist_ok=True)
 
-    # 取出本次唯一的正片（videos 已由 _select_best_videos 过滤并按体积排序）
     if not videos:
         return out
     primary, extras = videos[0], videos[1:]
-
-    # 其余合格候选也不搬：多版本并存会让目录含义模糊，且旧行为已证实有害。
     for extra in extras:
         out["skipped"].append({"src": str(extra), "reason": "not_primary"})
 
     ext = primary.suffix.lower()
-    # 文件名清洗：去掉非法字符（Windows 不允许 <>:"/\|?*）
     safe_title = re.sub(r'[<>:"/\\|?*]', "_", title).strip()
     dst_name = f"{code} {safe_title}{ext}"
     dst = dst_dir / dst_name
+
+    if dst.exists():
+        # 上次可能已落位但删源失败：同大小则清理源，避免永久重复副本。
+        reason = "exists"
+        try:
+            if (
+                primary.exists()
+                and not _is_symlink(primary)
+                and not _is_symlink(dst)
+                and primary.stat().st_size == dst.stat().st_size
+            ):
+                primary.unlink()
+                reason = "exists_source_removed"
+        except OSError:
+            pass
+        out["skipped"].append({"src": str(primary), "reason": reason})
+        return out
+
     try:
-        if dst.exists():
+        st = primary.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, f"源文件是符号链接，拒绝搬移：{primary}")
+        expected_size = st.st_size
+
+        try:
+            # 同盘：硬链接落位（原子且绝不覆盖）
+            os.link(primary, dst)
+        except FileExistsError:
             out["skipped"].append({"src": str(primary), "reason": "exists"})
             return out
-        # 跨盘移动（NAS -> 本地盘）：先 copy 再 unlink，避免 rename 跨盘失败。
-        # 注意：这里必须用 Path.rename（失败会抛 OSError），**不能用**
-        # utils.filesave.rename —— 后者只打日志不抛异常，跨盘失败时会被当成
-        # 移动成功，随后清理步骤把源文件删掉（ABF-375 就是这样丢的）。
-        try:
-            primary.rename(dst)  # 同盘用 rename（快且原子）
         except OSError:
-            # 并发保护：两个整理请求可能同时通过 dst.exists() 检查，随后都走
-            # copy2 写同一个目标文件 → 内容互相覆盖。做法是**先写唯一临时文件**，
-            # 全部写完后再原子落位；link / rename(exist_ok=False) 保证只有一个
-            # 请求能成功，另一个收到 FileExistsError 并按 exists 跳过。
+            # 跨盘 / 文件系统不支持硬链接 → 安全复制 + 独占落位
             tmp = dst_dir / f".{dst_name}.{os.getpid()}.{uuid.uuid4().hex}.part"
             try:
-                shutil.copy2(primary, tmp)
-                # 原子落位：若 dst 已被并发请求创建，这里会抛 FileExistsError。
-                # 优先用硬链接（POSIX 下 O_EXCL 语义），不支持时回退到 rename。
-                if hasattr(os, "link"):
-                    os.link(tmp, dst)
-                else:
-                    tmp.rename(dst)
+                _copy_nofollow(primary, tmp, expected_size)
+                _install_noclobber(tmp, dst)
             finally:
-                # 无论成败都清理临时文件，避免残留
                 try:
                     if tmp.exists():
                         tmp.unlink()
                 except OSError:
                     pass
-            # 落位后确认目标真实存在，再删源 —— 否则宁可报错保留源文件
-            if not dst.exists():
-                raise OSError(f"复制后目标文件不存在，已保留源文件：{dst}")
+            _remove_source_after_copy(primary, dst, expected_size)
+        else:
+            # 硬链接成功：dst 与源同 inode（后续写入会同时可见）
+            if _is_symlink(dst):
+                try:
+                    dst.unlink()
+                except OSError:
+                    pass
+                raise OSError(errno.ELOOP, f"落位后目标是符号链接，已拒绝：{dst}")
             try:
                 primary.unlink()
-            except OSError:
-                pass  # copy 成功，源文件删不掉也不致命
-        # 兜底校验：rename 成功也必须确认目标真的落地，避免「假成功」再删源
+            except OSError as e:
+                raise OSError(
+                    getattr(e, "errno", None) or errno.EIO, f"删除源文件失败：{e}"
+                ) from e
+
         if not dst.exists():
-            raise OSError(f"移动后目标文件不存在：{dst}")
+            raise OSError(errno.EIO, f"移动后目标文件不存在：{dst}")
         out["moved"].append({"src": str(primary), "dst": str(dst)})
     except FileExistsError:
-        # 并发请求已先落地同一个目标名 → 本请求按「已存在」跳过，不覆盖
         out["skipped"].append({"src": str(primary), "reason": "exists"})
     except OSError as e:
         out["errors"].append({"src": str(primary), "error": str(e)})
@@ -1476,6 +1606,42 @@ def organize_movie(
         f"[{code_norm}] 视频移动：{len(move_stats['moved'])} 个移动，"
         f"{len(move_stats['skipped'])} 个跳过，{len(move_stats['errors'])} 个失败"
     )
+
+    if move_stats["errors"]:
+        # 搬移失败绝不当成功：库里可能没有视频（源文件已保留），返回可重试失败，
+        # 让前端不要把卡片标成「已整理」。
+        logger.warning(
+            f"[{code_norm}] 视频搬移失败：{move_stats['errors'][0]['error']}"
+        )
+        return {
+            "ok": False,
+            "code": code_norm,
+            "wanted_folder": str(wanted_dir),
+            "dest_folder": str(dest_dir),
+            "month": month,
+            "files_copied": files_stats["copied"],
+            "files_skipped": files_stats["skipped"],
+            "files_errored": files_stats["errors"],
+            "videos_moved": len(move_stats["moved"]),
+            "videos_skipped": (
+                len(move_stats["skipped"]) + len(rejected) + len(other_videos)
+            ),
+            "videos_errored": len(move_stats["errors"]),
+            "nas_source": str(nas_item),
+            "nas_source_removed": False,
+            "other_codes": other_codes,
+            "other_code_videos": [v.name for v in other_videos],
+            "rejected_videos": rejected,
+            "skipped_videos": move_stats["skipped"],
+            "errors": move_stats["errors"],
+            "warning": (
+                f"{code_norm} 视频搬移失败（{move_stats['errors'][0]['error']}），"
+                f"源目录已保留，可稍后重试"
+            ),
+            "retryable": True,
+            "error": None,
+            "dry_run": dry_run,
+        }
 
     # 7) 清理源（如果是文件夹）
     #
