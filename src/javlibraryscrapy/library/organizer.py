@@ -41,7 +41,7 @@ from javlibraryscrapy.library.scanner import (
     VIDEO_EXTENSIONS,
 )
 from javlibraryscrapy.utils.fanart import split_poster_from_fanart
-from javlibraryscrapy.utils.filesave import rename, write_xml
+from javlibraryscrapy.utils.filesave import write_xml
 
 logger = logging.getLogger("library_organizer")
 
@@ -924,13 +924,16 @@ def _move_videos(
             out["skipped"].append({"src": str(primary), "reason": "exists"})
             return out
         # 跨盘移动（NAS -> 本地盘）：先 copy 再 unlink，避免 rename 跨盘失败。
-        # 并发保护：两个整理请求可能同时通过 dst.exists() 检查，随后都走 copy2
-        # 写同一个目标文件 → 内容互相覆盖导致损坏。做法是**先写唯一临时文件**，
-        # 全部写完后再原子 rename 到 dst；rename(exist_ok=False) 保证只有一个
-        # 请求能成功落地，另一个收到 FileExistsError 并按 exists 跳过。
+        # 注意：这里必须用 Path.rename（失败会抛 OSError），**不能用**
+        # utils.filesave.rename —— 后者只打日志不抛异常，跨盘失败时会被当成
+        # 移动成功，随后清理步骤把源文件删掉（ABF-375 就是这样丢的）。
         try:
-            rename(primary, dst)  # 同盘用 rename（快且原子）
+            primary.rename(dst)  # 同盘用 rename（快且原子）
         except OSError:
+            # 并发保护：两个整理请求可能同时通过 dst.exists() 检查，随后都走
+            # copy2 写同一个目标文件 → 内容互相覆盖。做法是**先写唯一临时文件**，
+            # 全部写完后再原子落位；link / rename(exist_ok=False) 保证只有一个
+            # 请求能成功，另一个收到 FileExistsError 并按 exists 跳过。
             tmp = dst_dir / f".{dst_name}.{os.getpid()}.{uuid.uuid4().hex}.part"
             try:
                 shutil.copy2(primary, tmp)
@@ -947,10 +950,16 @@ def _move_videos(
                         tmp.unlink()
                 except OSError:
                     pass
+            # 落位后确认目标真实存在，再删源 —— 否则宁可报错保留源文件
+            if not dst.exists():
+                raise OSError(f"复制后目标文件不存在，已保留源文件：{dst}")
             try:
                 primary.unlink()
             except OSError:
                 pass  # copy 成功，源文件删不掉也不致命
+        # 兜底校验：rename 成功也必须确认目标真的落地，避免「假成功」再删源
+        if not dst.exists():
+            raise OSError(f"移动后目标文件不存在：{dst}")
         out["moved"].append({"src": str(primary), "dst": str(dst)})
     except FileExistsError:
         # 并发请求已先落地同一个目标名 → 本请求按「已存在」跳过，不覆盖

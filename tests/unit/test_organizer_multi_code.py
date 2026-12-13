@@ -204,3 +204,62 @@ def test_pick_download_skips_unusable_larger_candidate(tmp_path, monkeypatch):
 
     assert item == pack_b
     assert [p.name for p in selected] == ["ABC-123.mp4"]
+
+
+def test_move_videos_falls_back_to_copy_on_cross_device(tmp_path, monkeypatch):
+    """EXDEV（跨挂载点 rename 失败）必须走 copy 分支，不能假成功后再删源。"""
+    import errno
+
+    src = tmp_path / "src" / "ABC-123.mp4"
+    src.parent.mkdir()
+    src.write_bytes(b"target-bytes")
+    dst_dir = tmp_path / "dst"
+    dst_dir.mkdir()
+
+    real_rename = type(src).rename
+
+    def exdev_rename(self, target):
+        if self.resolve() == src.resolve():
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(type(src), "rename", exdev_rename)
+
+    stats = og._move_videos([src], "ABC-123", "标题", dst_dir)
+
+    assert stats["errors"] == []
+    dst = dst_dir / "ABC-123 标题.mp4"
+    assert dst.read_bytes() == b"target-bytes"
+    assert not src.exists()
+    assert stats["moved"][0]["dst"] == str(dst)
+
+
+def test_move_videos_keeps_source_when_copy_fails(tmp_path, monkeypatch):
+    """copy 失败时必须保留源文件、报错，不能删源。"""
+    import errno
+
+    src = tmp_path / "src" / "ABC-123.mp4"
+    src.parent.mkdir()
+    src.write_bytes(b"target-bytes")
+    dst_dir = tmp_path / "dst"
+    dst_dir.mkdir()
+
+    real_rename = type(src).rename
+
+    def exdev_rename(self, target):
+        if self.resolve() == src.resolve():
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return real_rename(self, target)
+
+    def boom_copy(*args, **kwargs):
+        raise OSError(5, "I/O error")
+
+    monkeypatch.setattr(type(src), "rename", exdev_rename)
+    monkeypatch.setattr(og.shutil, "copy2", boom_copy)
+
+    stats = og._move_videos([src], "ABC-123", "标题", dst_dir)
+
+    assert stats["moved"] == []
+    assert stats["errors"]
+    assert src.exists()
+    assert not (dst_dir / "ABC-123 标题.mp4").exists()
