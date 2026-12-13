@@ -204,3 +204,98 @@ def test_pick_download_skips_unusable_larger_candidate(tmp_path, monkeypatch):
 
     assert item == pack_b
     assert [p.name for p in selected] == ["ABC-123.mp4"]
+
+
+def test_move_videos_falls_back_to_copy_on_cross_device(tmp_path, monkeypatch):
+    """EXDEV（跨挂载点 link 失败）必须走安全 copy 分支，不能假成功后再删源。"""
+    import errno
+    import os as _os
+
+    src = tmp_path / "src" / "ABC-123.mp4"
+    src.parent.mkdir()
+    src.write_bytes(b"target-bytes")
+    dst_dir = tmp_path / "dst"
+    dst_dir.mkdir()
+
+    real_link = _os.link
+
+    def link_exdev(a, b, *args, **kwargs):
+        if _os.path.basename(str(a)) == "ABC-123.mp4":
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return real_link(a, b, *args, **kwargs)
+
+    monkeypatch.setattr(og.os, "link", link_exdev)
+
+    stats = og._move_videos([src], "ABC-123", "标题", dst_dir)
+
+    assert stats["errors"] == []
+    dst = dst_dir / "ABC-123 标题.mp4"
+    assert dst.read_bytes() == b"target-bytes"
+    assert not src.exists()
+    assert stats["moved"][0]["dst"] == str(dst)
+
+
+def test_move_videos_keeps_source_when_copy_fails(tmp_path, monkeypatch):
+    """copy 失败时必须保留源文件、报错，不能删源。"""
+    import errno
+    import os as _os
+
+    src = tmp_path / "src" / "ABC-123.mp4"
+    src.parent.mkdir()
+    src.write_bytes(b"target-bytes")
+    dst_dir = tmp_path / "dst"
+    dst_dir.mkdir()
+
+    real_link = _os.link
+
+    def link_exdev(a, b, *args, **kwargs):
+        if _os.path.basename(str(a)) == "ABC-123.mp4":
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return real_link(a, b, *args, **kwargs)
+
+    def boom_copy(*args, **kwargs):
+        raise OSError(5, "I/O error")
+
+    monkeypatch.setattr(og.os, "link", link_exdev)
+    monkeypatch.setattr(og, "_copy_nofollow", boom_copy)
+
+    stats = og._move_videos([src], "ABC-123", "标题", dst_dir)
+
+    assert stats["moved"] == []
+    assert stats["errors"]
+    assert src.exists()
+    assert not (dst_dir / "ABC-123 标题.mp4").exists()
+
+
+def test_move_videos_never_overwrites_existing_destination(tmp_path, monkeypatch):
+    """目标已存在（比如用户自己的同名文件）时必须跳过，不能覆盖。"""
+    src = tmp_path / "src" / "ABC-123.mp4"
+    src.parent.mkdir()
+    src.write_bytes(b"new-video")
+    dst_dir = tmp_path / "dst"
+    dst_dir.mkdir()
+    dst = dst_dir / "ABC-123 标题.mp4"
+    dst.write_bytes(b"user-existing-video")
+
+    stats = og._move_videos([src], "ABC-123", "标题", dst_dir)
+
+    assert stats["moved"] == []
+    assert stats["skipped"][0]["reason"] == "exists"
+    assert dst.read_bytes() == b"user-existing-video"
+    assert src.exists()
+
+
+def test_remove_source_after_copy_aborts_when_source_changed(tmp_path):
+    """源在落位期间被继续写入时：撤销目标、保留源、报错。"""
+    import pytest
+
+    src = tmp_path / "src.mp4"
+    src.write_bytes(b"x" * 10)
+    dst = tmp_path / "dst.mp4"
+    dst.write_bytes(b"x" * 5)
+
+    with pytest.raises(OSError):
+        og._remove_source_after_copy(src, dst, expected_size=5)
+
+    assert src.exists()
+    assert not dst.exists()
