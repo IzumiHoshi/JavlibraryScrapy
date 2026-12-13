@@ -11,8 +11,9 @@ moov 都写完了），但整个种子卡在 90%+ 的某个小文件上，于是
 时长完整，但中间整段是零（并行下载的块没到位）。所以这里用三道闸确认内容：
 
 1. **容器**：ffprobe 能解析出时长（moov 完整），且有时长合理的视频流；
-2. **抽样解码**：头 / 中 / 尾三处各解 3~15 秒，``-v error`` 不能有任何报错；
-3. **零块扫描**：等距抽 64 个 64KB 块，正常视频不该出现「整块几乎全零」
+2. **抽样解码**：头 / 中 / 尾三处各解 3~15 秒，解码**视频帧**后取哈希：
+   有任何报错、或窗口里一帧都没有，都判不完整；
+3. **零块扫描**：等距抽块，正常视频不该出现「整块几乎全零」
    （未下载的块在预分配文件里就是零）。
 
 三道全过才判定为「内容完整、可以当正片搬走」。保守优先：任何一道不过都判
@@ -211,30 +212,7 @@ def probe_container(path: Path, *, timeout: int = _FFPROBE_TIMEOUT) -> Tuple[Opt
     return info, ""
 
 
-def _video_packets_in_window(path: Path, start: float, length: float, timeout: int) -> int:
-    """数一数 ``[start, start+length)`` 这段里有多少个视频包。
-
-    只解码成功还不够：容器里可能只有音频、或视频段是空的，``ffmpeg -f null`` 照样
-    退出 0。这里再确认该窗口真的有视频包，避免把「只有声音的残片」判成完整。
-    """
-    tools = ffmpeg_tools()
-    if not tools:
-        return -1
-    rc, out, err = _run(
-        [
-            tools[0], "-v", "error",
-            "-protocol_whitelist", _ALLOWED_PROTOCOLS,
-            "-select_streams", "v:0",
-            "-read_intervals", f"{start:g}%+{length:g}",
-            "-show_entries", "packet=pts_time",
-            "-of", "csv=p=0",
-            str(path),
-        ],
-        timeout,
-    )
-    if rc != 0:
-        return -1
-    return sum(1 for line in out.splitlines() if line.strip())
+_EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 
 def decode_window_ok(
@@ -246,9 +224,13 @@ def decode_window_ok(
     duration: Optional[float] = None,
     timeout: int = _FFMPEG_TIMEOUT,
 ) -> Tuple[bool, str]:
-    """解码一小段并确认里面有视频帧，返回 ``(ok, err)``。
+    """解码一小段并确认**真的有视频帧**，返回 ``(ok, err)``。
 
     ``start`` 为绝对秒数；传 ``None`` 表示从 ``duration - tail_seconds`` 开始。
+
+    用 ``-map 0:v:0 -f hash`` 而不是 ``-f null``：null muxer 会对「首帧 DTS
+    不单调」报错（很多正常片子都有），会被误判成损坏；hash muxer 只输出
+    解码后视频帧的摘要，空窗口得到的是空串的 sha256，据此判断有没有画面。
     """
     tools = ffmpeg_tools()
     if not tools:
@@ -263,17 +245,23 @@ def decode_window_ok(
         tools[1], "-v", "error",
         "-ss", f"{start:g}", "-t", f"{length:g}",
         "-protocol_whitelist", _ALLOWED_PROTOCOLS,
-        "-i", str(path), "-f", "null", "-",
+        "-i", str(path),
+        "-map", "0:v:0",
+        "-f", "hash", "-hash", "sha256", "-",
     ]
-    rc, _out, err = _run(args, timeout)
+    rc, out, err = _run(args, timeout)
     if rc != 0 or err:
         first = err.splitlines()[0] if err else f"ffmpeg 退出码 {rc}"
         return False, first
-    packets = _video_packets_in_window(path, start, length, timeout)
-    if packets == 0:
+    digest = ""
+    for line in out.splitlines():
+        if line.strip().startswith("SHA256="):
+            digest = line.split("=", 1)[1].strip()
+    if not digest:
+        # 没有视频帧时 hash muxer 也会输出空摘要（e3b0c442...），见下
         return False, "该窗口没有视频帧（可能只有音频/空白）"
-    if packets < 0:
-        return False, "该窗口的视频包探测失败"
+    if digest == _EMPTY_SHA256:
+        return False, "该窗口没有视频帧（解码结果为空）"
     return True, ""
 
 
