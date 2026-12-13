@@ -49,13 +49,26 @@ logger = logging.getLogger("library_organizer")
 _VIDEO_EXTS = VIDEO_EXTENSIONS
 
 # 文件名里「像车牌」的片段（ABC-123 / T28-001 / 20ID-020 / ABP-12345；
-# 兼容 . _ 空格分隔）。「一个下载文件夹里有多个车牌」时靠它区分本车视频和
-# 其它车视频，避免搬错片。要求字母/数字之间有分隔符：1080p / x264 这类
-# 画质/编码标记不会被误认成车牌（编码标签另有 _CARID_FALSE_PREFIXES 兜底）。
+# 兼容 . _ 空格分隔；也接受 normalize_carid 允许的单字母前缀 / 任意位后缀）。
+# 「一个下载文件夹里有多个车牌」时靠它区分本车视频和其它车视频，避免搬错片。
 _CARID_TOKEN_RE = re.compile(
-    r"(?<![A-Z0-9])([A-Z]{2,6}\d*|[A-Z]\d{2,}|\d{2}[A-Z]{2,})[-_. ]([0-9]{1,6})(?![0-9])",
+    r"(?<![A-Z0-9])([A-Z]{1,10}\d*|\d{2,4}[A-Z]{2,})[-_. ]([0-9]{1,8})(?![0-9])",
     re.IGNORECASE,
 )
+
+# 无分隔符写法（IPZZ907 / SNOS458）：normalize_carid 也接受这种格式。
+_COMPACT_CARID_RE = re.compile(
+    r"(?<![A-Z0-9])([A-Z]{2,6})([0-9]{2,6})(?![0-9])",
+    re.IGNORECASE,
+)
+
+# 画质 / 编码数字：紧跟在字母后面时不是车牌后缀（1080p、x264 之类）
+_CARID_QUALITY_DIGITS = frozenset(
+    {"1080", "720", "2160", "1440", "480", "576", "264", "265", "1280", "1920", "3840"}
+)
+
+# 站点名前缀特征：``hhd800.com@...`` / ``xxx.xyz@...`` —— 紧跟 .com. / .xyz@
+_SITE_NAME_SUFFIX_RE = re.compile(r"[.][A-Z]{2,5}[.@]", re.IGNORECASE)
 
 # 常见视频标签：长得像车牌，但其实是画质 / 编码 / 分卷标记（不算「其它车牌」）
 _CARID_FALSE_PREFIXES = frozenset(
@@ -227,10 +240,10 @@ def find_nas_download(
 
 
 def _norm_carid(cid: str) -> str:
-    """车牌规范化：大写、后缀去前导 0。
+    """车牌规范化：大写、分隔符统一、后缀去前导 0。
 
-    ``AVOP-00127`` 与 ``AVOP-127`` 视为同一部（与 utils.car 的归一化一致）；
-    没有分隔符的写法原样大写返回，供边界匹配使用。
+    ``AVOP-00127`` / ``AVOP_00127`` / ``AVOP00127`` 都归一成 ``AVOP-127``
+    （与 normalize_carid / utils.car 的口径一致）。
     """
     if not cid:
         return ""
@@ -238,6 +251,9 @@ def _norm_carid(cid: str) -> str:
     prefix, sep, num = s.partition("-")
     if sep and num.isdigit():
         return f"{prefix}-{int(num)}"
+    m = re.fullmatch(r"([A-Z]+)([0-9]+)", s)
+    if m:
+        return f"{m.group(1)}-{int(m.group(2))}"
     return s
 
 
@@ -271,18 +287,36 @@ def _name_matches(name: str, code_u: str) -> bool:
 def _carids_in_name(name: str) -> set:
     """从文件名里抽出所有「像车牌」的片段（统一大写，形如 ``ABC-123``）。
 
-    用于「一个下载文件夹里有多个不同车牌」的场景：区分哪些视频属于本车、
-    哪些属于其它车。``video.mp4`` 这类没有车牌的返回空集。
+    覆盖 ``normalize_carid`` 接受的格式：带分隔符（``ABC-123`` / ``ABC.123`` /
+    ``ABC_123``）和无分隔符（``ABC123`` / ``IPZZ907``）。排除画质/编码数字
+    （``1080p``、``x264``）与站点名前缀（``hhd800.com@...``）。
+    ``video.mp4`` 这类没有车牌的返回空集。
     """
     if not name:
         return set()
-    normalized = name.upper().replace(".", "-").replace("_", "-")
+    upper = name.upper()
     out: set = set()
-    for m in _CARID_TOKEN_RE.finditer(normalized):
-        prefix = m.group(1)
+
+    for m in _CARID_TOKEN_RE.finditer(upper):
+        prefix, digits = m.group(1), m.group(2)
         if prefix in _CARID_FALSE_PREFIXES:
             continue
-        out.add(f"{prefix}-{m.group(2)}")
+        # 单字母前缀 + 画质数字（C-1080）不是车牌
+        if len(prefix) == 1 and digits in _CARID_QUALITY_DIGITS:
+            continue
+        out.add(f"{prefix}-{digits}")
+
+    for m in _COMPACT_CARID_RE.finditer(upper):
+        prefix, digits = m.group(1), m.group(2)
+        if prefix in _CARID_FALSE_PREFIXES:
+            continue
+        if digits in _CARID_QUALITY_DIGITS:
+            continue
+        # 紧跟 .com. / .xyz@ 等 → 站点名前缀，不是车牌
+        if _SITE_NAME_SUFFIX_RE.match(upper[m.end():m.end() + 6]):
+            continue
+        out.add(f"{prefix}-{digits}")
+
     return out
 
 
@@ -323,14 +357,17 @@ def _split_videos_by_code(
     for v in videos:
         (matching if _video_matches_code(v.name, code_u) else others).append(v)
 
-    other_codes = sorted(
-        {
-            cid
-            for v in others
-            for cid in _carids_in_name(v.name)
-            if _norm_carid(cid) != target
-        }
-    )
+    other_raw = {
+        cid
+        for v in others
+        for cid in _carids_in_name(v.name)
+        if _norm_carid(cid) != target
+    }
+    # 同一部车可能同时被识别成 ABC-123 / ABC123，按规范化去重后只展示一个
+    other_by_norm: Dict[str, str] = {}
+    for cid in sorted(other_raw):
+        other_by_norm.setdefault(_norm_carid(cid), cid)
+    other_codes = sorted(other_by_norm.values())
     if matching:
         return matching, others, other_codes
     if other_codes:

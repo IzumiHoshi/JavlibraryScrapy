@@ -162,6 +162,19 @@ def test_codec_and_quality_tags_are_not_car_codes():
     assert og._carids_in_name("video-x264-1080p.mkv") == set()
     assert og._carids_in_name("movie-x265-1080p.mp4") == set()
     assert og._carids_in_name("ABC-123-HD-1080p.mkv") == {"ABC-123"}
+    assert og._carids_in_name("video1080p.mp4") == set()
+    # 单字母前缀 + 画质数字不是车牌；但单字母 + 正常后缀可以
+    assert og._carids_in_name("C-1080p.mp4") == set()
+    assert og._carids_in_name("A-1234.mp4") == {"A-1234"}
+
+
+def test_compact_codes_are_recognized_but_site_prefixes_are_not():
+    # normalize_carid 接受的无分隔符写法（抽取时统一成 ABC-123 形式）
+    assert og._carids_in_name("SNOS458.mp4") == {"SNOS-458"}
+    assert og._video_matches_code("SNOS458.mp4", "SNOS-458") is True
+    # 站点名前缀（hhd800.com@...）不是车牌
+    assert og._carids_in_name("hhd800.com@video.mp4") == set()
+    assert og._carids_in_name("hhd800.com@XYZ456.mp4") == {"XYZ-456"}
 
 
 def test_carid_normalization_strips_leading_zeros():
