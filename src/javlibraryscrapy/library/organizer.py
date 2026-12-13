@@ -51,16 +51,23 @@ logger = logging.getLogger("library_organizer")
 _VIDEO_EXTS = VIDEO_EXTENSIONS
 
 # 文件名里「像车牌」的片段（ABC-123 / T28-001 / 20ID-020 / ABP-12345；
-# 兼容 . _ 空格分隔；也接受 normalize_carid 允许的单字母前缀 / 任意位后缀）。
-# 「一个下载文件夹里有多个车牌」时靠它区分本车视频和其它车视频，避免搬错片。
+# 兼容 . _ 分隔；也接受 normalize_carid 允许的单字母前缀 / 任意位后缀）。
+# 不用空格作分隔符：站点名前缀（madoubt.com 239929.xyz）会被误判成 COM-239929。
 _CARID_TOKEN_RE = re.compile(
-    r"(?<![A-Z0-9])([A-Z]{1,10}\d*|\d{2,4}[A-Z]{2,})[-_. ]([0-9]{1,8})(?![0-9])",
+    r"(?<![A-Z0-9])([A-Z]{1,10}\d*|\d{2,4}[A-Z]{2,})[-_.]([0-9]{1,8})(?![0-9])",
     re.IGNORECASE,
 )
 
 # 无分隔符写法（IPZZ907 / SNOS458）：normalize_carid 也接受这种格式。
+# 后缀要求 3 位以上：画质/游戏标签（PLUS18GAMES、x264）不会被误认。
 _COMPACT_CARID_RE = re.compile(
-    r"(?<![A-Z0-9])([A-Z]{2,6})([0-9]{2,6})(?![0-9])",
+    r"(?<![A-Z0-9])([A-Z]{2,6})([0-9]{3,6})(?![0-9])",
+    re.IGNORECASE,
+)
+
+# 范围写法：ABF-375~377 / ABF-375～377（一个下载项/文件覆盖多部片子）
+_RANGE_RE = re.compile(
+    r"(?<![A-Z0-9])([A-Z]{1,10}\d*|\d{2,4}[A-Z]{2,})[-_.]([0-9]{1,6})[~～]([0-9]{1,6})(?![0-9])",
     re.IGNORECASE,
 )
 
@@ -259,31 +266,42 @@ def _norm_carid(cid: str) -> str:
     return s
 
 
+def _fallback_matches(name: str, code_u: str) -> bool:
+    """抽不出车牌时的兜底匹配：完整边界，且排除 ``@SIS001@`` 这类站点标签。
+
+    无分隔符写法要求匹配后不能紧跟字母数字（``PLUS18GAMES`` 不命中
+    ``PLUS-18``），但带分隔写法允许 ``ABC-123C`` 这种后缀标记。
+    """
+    upper = name.upper().replace("_", "-").replace(".", "-")
+    separated = code_u.upper()
+    compact = re.sub(r"[-_. ]", "", separated)
+    patterns = (
+        re.compile(r"(?<![A-Z0-9])" + re.escape(separated) + r"(?![0-9])"),
+        re.compile(r"(?<![A-Z0-9])" + re.escape(compact) + r"(?![0-9A-Z])"),
+    )
+    for pattern in patterns:
+        for m in pattern.finditer(upper):
+            before = upper[m.start() - 1] if m.start() > 0 else ""
+            after = upper[m.end()] if m.end() < len(upper) else ""
+            if before == "@" and after == "@":
+                continue  # @SIS001@ 是站点标签，不是车牌
+            return True
+    return False
+
+
 def _name_matches(name: str, code_u: str) -> bool:
     """文件名 / 目录名是否属于 ``code_u``。
 
     能抽出车牌片段时按**完整车牌**比较（``ABC-123`` 不会命中 ``ABC-1234``）；
     抽不出车牌片段时（``video.mp4`` 等）退回带边界的子串匹配，同时兼容
-    无分隔符写法（``IPZZ907``）。
+    无分隔符 / 短后缀写法（``IPZZ07``）。
     """
     ids = _carids_in_name(name)
     if ids:
         target = _norm_carid(code_u)
-        return target in {_norm_carid(cid) for cid in ids}
-
-    upper = name.upper().replace(".", "-").replace("_", "-")
-    if re.search(r"(?<![A-Z0-9])" + re.escape(code_u.upper()) + r"(?![0-9])", upper):
-        return True
-    # 无分隔符写法：去掉分隔符后带边界比较（IPZZ907 / SNOS458）
-    compact_target = re.sub(r"[-_. ]", "", code_u.upper())
-    compact_name = re.sub(r"[-_. ]", "", upper)
-    return (
-        re.search(
-            r"(?<![A-Z0-9])" + re.escape(compact_target) + r"(?![0-9])",
-            compact_name,
-        )
-        is not None
-    )
+        if target in {_norm_carid(cid) for cid in ids}:
+            return True
+    return _fallback_matches(name, code_u)
 
 
 def _carids_in_name(name: str) -> set:
@@ -317,41 +335,105 @@ def _carids_in_name(name: str) -> set:
         # 紧跟 .com. / .xyz@ 等 → 站点名前缀，不是车牌
         if _SITE_NAME_SUFFIX_RE.match(upper[m.end():m.end() + 6]):
             continue
+        # 站点标签形如 @SIS001@ → 两翼都是 @，不当作车牌
+        start = m.start()
+        if start > 0 and upper[start - 1] == "@" and upper[m.end():m.end() + 1] == "@":
+            continue
         out.add(f"{prefix}-{digits}")
 
+    # 范围写法（ABF-375~377）展开成 375/376/377，便于按其中任意一部整理
+    rejected_endpoints: List[Tuple[str, Tuple[int, int]]] = []
+    for m in _RANGE_RE.finditer(upper):
+        prefix, lo_s, hi_s = m.group(1), m.group(2), m.group(3)
+        if prefix in _CARID_FALSE_PREFIXES:
+            continue
+        lo, hi = int(lo_s), int(hi_s)
+        if lo > hi:
+            lo, hi = hi, lo
+        if hi - lo > 99:
+            # 跨度太大不像「一包几部」：忽略范围；它的端点若只出现在范围里，
+            # 也不能当作独立车牌（否则 ABC-1~9999 会命中 ABC-1）
+            rejected_endpoints.append((f"{prefix}-{lo_s}", m.span()))
+            rejected_endpoints.append((f"{prefix}-{hi_s}", m.span()))
+            continue
+        width = max(len(lo_s), len(hi_s))
+        for n in range(lo, hi + 1):
+            # 单字母前缀 + 画质数字（C-264~265）是编码标签，不是车牌
+            if len(prefix) == 1 and str(n) in _CARID_QUALITY_DIGITS:
+                continue
+            out.add(f"{prefix}-{str(n).zfill(width)}")
+
+    # 去掉「只作为被拒绝范围端点出现」的假车牌
+    for cid, span in rejected_endpoints:
+        pattern = re.compile(
+            r"(?<![A-Z0-9])" + re.escape(cid) + r"(?![0-9])", re.IGNORECASE
+        )
+        has_outside = any(
+            not (span[0] <= mm.start() < span[1]) for mm in pattern.finditer(upper)
+        )
+        if not has_outside:
+            out.discard(cid)
+
     return out
+
+
+def _has_ambiguous_range(name: str) -> bool:
+    """名字里是否存在跨度 2..100 的车牌范围（成员 > 1）。
+
+    范围命名的下载项（``ABF-375~377``）若里面的视频文件名都不带车牌，就无法
+    判断哪个视频属于哪一部 —— 调用方应拒绝按体积兜底，避免把任意一部塞进
+    目标车牌。
+    """
+    if not name:
+        return False
+    for m in _RANGE_RE.finditer(name.upper()):
+        prefix = m.group(1)
+        if prefix in _CARID_FALSE_PREFIXES:
+            continue
+        lo, hi = int(m.group(2)), int(m.group(3))
+        if lo > hi:
+            lo, hi = hi, lo
+        if 1 <= hi - lo <= 99:
+            return True
+    return False
 
 
 def _video_matches_code(name: str, code_u: str) -> bool:
     """文件名是否属于 ``code_u`` 这部车。
 
     能抽出车牌片段时按**完整车牌**比较（避免 ``ABP-123`` 误命中 ``ABP-1234``）；
-    抽不出车牌时退回 ``_name_matches``（兼容无车牌文件名 / 无分隔符写法）。
+    抽不出、或抽出了别的车牌但本车以短后缀/无分隔符出现时，仍用
+    :func:`_fallback_matches` 兜底（``IPZZ07_ABC-123.mp4`` 命中 ``IPZZ-07``）。
     """
     ids = _carids_in_name(name)
     if ids:
         target = _norm_carid(code_u)
-        return target in {_norm_carid(cid) for cid in ids}
-    return _name_matches(name, code_u)
+        if target in {_norm_carid(cid) for cid in ids}:
+            return True
+    return _fallback_matches(name, code_u)
 
 
 def _split_videos_by_code(
     videos: List[Path],
     code_u: str,
     folder_matched: bool,
+    *,
+    ambiguous_range: bool = False,
 ) -> Tuple[List[Path], List[Path], List[str]]:
     """把候选视频分成「属于本车」和「其它车牌」。
 
     返回 ``(selected, others, other_codes)``：
     - ``selected``：属于本车的视频（交给 ``_move_videos`` 再选最大的那部）
     - ``others``：属于其它车牌 / 认不出车牌的剩余视频（不搬、不删）
-    - ``other_codes``：``others`` 里能识别的其它车牌（排序后，用于日志/前端提示）
+    - ``other_codes``：``others`` **以及 selected 文件名里**能识别的其它车牌
+      （排序后，用于日志/前端提示）；单文件多车牌时，提示「文件本身含多车牌」
 
     规则：
     1. 有本车候选 → 只搬本车的，其它车的留下（目录因此不会被删）
     2. 没有本车候选、但能认出别的车牌 → 返回空 + 其它车牌（**宁可不动，也不搬错片**）
     3. 完全认不出车牌（``video.mp4`` 等）且下载项目录名已匹配本车 → 沿用旧行为
-       （按体积选最大），不因为文件名没车牌就放弃
+       （按体积选最大）；但 ``ambiguous_range=True``（范围命名、成员>1）时
+       **不兜底**，否则任意一部会被塞进目标车牌
     """
     target = _norm_carid(code_u)
     matching: List[Path] = []
@@ -365,6 +447,14 @@ def _split_videos_by_code(
         for cid in _carids_in_name(v.name)
         if _norm_carid(cid) != target
     }
+    # 单个下载文件本身可能包含多个车牌（如 ABC-123_XYZ-456.mp4）：匹配文件里
+    # 出现的其它车牌也要提示 —— 否则「按本车整理」会把整包内容都搬走而用户不知情。
+    other_raw |= {
+        cid
+        for v in matching
+        for cid in _carids_in_name(v.name)
+        if _norm_carid(cid) != target
+    }
     # 同一部车可能同时被识别成 ABC-123 / ABC123，按规范化去重后只展示一个
     other_by_norm: Dict[str, str] = {}
     for cid in sorted(other_raw):
@@ -374,8 +464,44 @@ def _split_videos_by_code(
         return matching, others, other_codes
     if other_codes:
         return [], others, other_codes
-    # 文件名里认不出车牌：只有「下载项目录名已经匹配本车」时才沿用旧行为
-    return (list(videos) if folder_matched else []), others, []
+    # 文件名里认不出车牌：只有「下载项目录名已经匹配本车」时才沿用旧行为；
+    # 范围命名的下载项（ABF-375~377）里无车牌视频无法判断归属，不兜底。
+    if folder_matched and not ambiguous_range:
+        return list(videos), others, []
+    return [], others, []
+
+
+def _multi_code_warning(
+    code_norm: str,
+    other_codes: List[str],
+    *,
+    src_was_dir: bool,
+    moved: bool,
+    other_videos: List[Path],
+) -> Optional[str]:
+    """多车牌场景的 warning：说明哪些还留在下载目录、哪些随文件移走了。"""
+    if not other_codes:
+        return None
+    codes = ", ".join(other_codes)
+    if other_videos:
+        return (
+            f"下载项里还包含其它车牌：{codes}；只搬走 {code_norm} 的视频，"
+            f"其余文件保留在下载目录"
+        )
+    if moved:
+        if src_was_dir:
+            return (
+                f"下载项里还包含其它车牌：{codes}；对应视频已随本次整理移走，"
+                f"无法再从原下载项整理"
+            )
+        return (
+            f"该下载文件本身包含多个车牌：{codes}；已按 {code_norm} 整理，"
+            f"文件已移走，其它车牌无法再从它整理"
+        )
+    return (
+        f"下载文件包含多个车牌：{codes}；本次未搬走该文件（目标已存在或搬移失败），"
+        f"其它车牌仍可从该文件整理"
+    )
 
 
 def _pick_download_for_code(
@@ -407,7 +533,10 @@ def _pick_download_for_code(
         videos, rejected = _select_best_videos(cand)
         folder_matched = _name_matches(cand.name, code_u)
         selected, others, other_codes = _split_videos_by_code(
-            videos, code_u, folder_matched
+            videos,
+            code_u,
+            folder_matched,
+            ambiguous_range=_has_ambiguous_range(cand.name),
         )
         if first is None:
             first = (cand, selected, others, other_codes, rejected)
@@ -1383,6 +1512,7 @@ def organize_movie(
                 _add_plan(f"[scan] 未在 NAS 下载目录找到 {code_norm} 的下载文件")
         else:
             src_was_dir = nas_item.is_dir()
+            ambiguous_range = _has_ambiguous_range(nas_item.name)
             if src_was_dir:
                 _add_plan(f"[scan] 下载项：{nas_item}")
             for r in rejected:
@@ -1401,6 +1531,11 @@ def organize_movie(
                         f"[wait] {nas_item.name} 里没有 {code_norm} 的视频"
                         f"（发现其它车牌：{', '.join(other_codes)}），不会搬任何视频"
                     )
+                elif ambiguous_range:
+                    _add_plan(
+                        f"[wait] {nas_item.name} 是范围命名，且视频文件名没有车牌，"
+                        f"无法确定归属，不会搬任何视频"
+                    )
                 else:
                     _add_plan(
                         f"[wait] {nas_item.name} 里没有合格正片（全部是广告/预告/未下完），不会搬任何视频"
@@ -1411,6 +1546,22 @@ def organize_movie(
                 ext = v.suffix.lower()
                 dst_name = f"{code_norm} {safe_title}{ext}"
                 _add_plan(f"[move+rename] {v.name} -> {dest_dir / dst_name}")
+                if other_codes:
+                    if src_was_dir and other_videos:
+                        _add_plan(
+                            f"[warn] 下载项里还有其它车牌：{', '.join(other_codes)}；"
+                            f"实际只搬走本车视频，其余文件保留"
+                        )
+                    elif src_was_dir:
+                        _add_plan(
+                            f"[warn] 该视频本身含其它车牌：{', '.join(other_codes)}；"
+                            f"实际整理会把它移走，其它车牌无法再从原下载项整理"
+                        )
+                    else:
+                        _add_plan(
+                            f"[warn] 该文件包含多个车牌：{', '.join(other_codes)}；"
+                            f"实际整理会移走该文件，其它车牌将无法再从它整理"
+                        )
                 for extra in videos[1:]:
                     _add_plan(f"[skip] {extra.name}  (not_primary)")
                 if src_was_dir:
@@ -1459,6 +1610,25 @@ def organize_movie(
             # 多车牌下载包：本车候选被搬走，其它车候选保留
             "other_codes": other_codes,
             "other_code_videos": [v.name for v in other_videos],
+            # 预览也把「单文件多车牌 / 范围命名」的限制说清楚
+            "warning": (
+                (
+                    f"该下载文件本身包含多个车牌：{', '.join(other_codes)}；"
+                    f"实际整理会移走该文件，其它车牌将无法再从它整理"
+                )
+                if nas_item is not None and other_codes and not nas_item.is_dir()
+                else (
+                    _multi_code_warning(
+                        code_norm,
+                        other_codes,
+                        src_was_dir=bool(nas_item is not None and nas_item.is_dir()),
+                        moved=True,
+                        other_videos=other_videos,
+                    )
+                    if other_codes
+                    else None
+                )
+            ),
             "error": None,
             "dry_run": True,
             "plan": plan,
@@ -1520,6 +1690,7 @@ def organize_movie(
 
     # 6) 分组结果（本车 / 其它车牌）已由上一步给出；只搬本车视频
     src_was_dir = nas_item.is_dir()
+    ambiguous_range = _has_ambiguous_range(nas_item.name)
     if rejected:
         logger.info(
             f"[{code_norm}] 已跳过 {len(rejected)} 个非正片候选："
@@ -1590,8 +1761,15 @@ def organize_movie(
             "nas_source": str(nas_item),
             "nas_source_removed": False,
             "warning": (
-                f"{code_norm} 的下载项里只有广告/预告或未下完的视频，"
-                f"没有合格正片（已跳过 {len(rejected)} 个候选）；源目录已保留，可稍后重试"
+                (
+                    f"{code_norm} 的下载项是范围命名（{nas_item.name}）且视频文件名没有车牌，"
+                    f"无法确定归属；未搬任何文件，源目录已保留，可稍后重试"
+                )
+                if ambiguous_range
+                else (
+                    f"{code_norm} 的下载项里只有广告/预告或未下完的视频，"
+                    f"没有合格正片（已跳过 {len(rejected)} 个候选）；源目录已保留，可稍后重试"
+                )
             ),
             "rejected_videos": rejected,
             # 让调用方能区分「没视频」和「真失败」，并允许稍后重试而不被
@@ -1728,13 +1906,12 @@ def organize_movie(
         # 多车牌下载包：只搬本车视频，其它车的候选原样保留在下载目录
         "other_codes": other_codes,
         "other_code_videos": [v.name for v in other_videos],
-        "warning": (
-            (
-                f"下载项里还包含其它车牌：{', '.join(other_codes)}；"
-                f"只搬走 {code_norm} 的视频，其余文件保留在下载目录"
-            )
-            if other_codes
-            else None
+        "warning": _multi_code_warning(
+            code_norm,
+            other_codes,
+            src_was_dir=src_was_dir,
+            moved=bool(move_stats["moved"]),
+            other_videos=other_videos,
         ),
         "error": None,
         "dry_run": dry_run,
