@@ -1,0 +1,140 @@
+"""整理时「一个下载文件夹里有多个不同车牌」的处理。
+
+覆盖：
+- 从文件名抽车牌（避免把 1080p / x264 这类标记当成车牌）
+- 按车牌把候选分成「本车 / 其它车」
+- 下载项目录名不带车牌时，按内容（第一层视频文件名）找到它
+"""
+
+from pathlib import Path
+
+from javlibraryscrapy.library import organizer as og
+
+
+def test_carids_in_name_extracts_expected_codes():
+    assert og._carids_in_name("hhd800.com@SNOS-458-C.mp4") == {"SNOS-458"}
+    assert og._carids_in_name("T28-001.mp4") == {"T28-001"}
+    assert og._carids_in_name("20ID-020.mp4") == {"20ID-020"}
+    assert og._carids_in_name("SNOS.458.1080p.mkv") == {"SNOS-458"}
+    # 画质/编码标记不是车牌
+    assert og._carids_in_name("ABC-123-HD-1080p.mkv") == {"ABC-123"}
+    assert og._carids_in_name("video.mp4") == set()
+
+
+def test_video_matches_code_uses_full_code_not_substring():
+    assert og._video_matches_code("ABC-123-C.mp4", "ABC-123") is True
+    # ABP-123 不能误命中 ABP-1234
+    assert og._video_matches_code("ABP-1234.mp4", "ABP-123") is False
+
+
+def test_split_prefers_target_code_and_reports_others(tmp_path):
+    files = [
+        tmp_path / "ABC-123.mp4",
+        tmp_path / "XYZ-456.mkv",
+        tmp_path / "ABC-123-cd2.mp4",
+    ]
+    selected, others, other_codes = og._split_videos_by_code(files, "ABC-123", True)
+
+    assert {p.name for p in selected} == {"ABC-123.mp4", "ABC-123-cd2.mp4"}
+    assert {p.name for p in others} == {"XYZ-456.mkv"}
+    assert other_codes == ["XYZ-456"]
+
+
+def test_split_refuses_when_folder_has_only_other_codes(tmp_path):
+    files = [tmp_path / "XYZ-456.mp4", tmp_path / "QWE-789.mkv"]
+    selected, others, other_codes = og._split_videos_by_code(files, "ABC-123", True)
+
+    assert selected == []
+    assert others == files
+    assert other_codes == ["QWE-789", "XYZ-456"]
+
+
+def test_split_generic_names_fallback_only_when_folder_name_matched(tmp_path):
+    files = [tmp_path / "video.mp4", tmp_path / "sample2.mkv"]
+
+    selected, _, _ = og._split_videos_by_code(files, "ABC-123", folder_matched=True)
+    assert selected == files
+
+    selected_no_match, _, _ = og._split_videos_by_code(files, "ABC-123", folder_matched=False)
+    assert selected_no_match == []
+
+
+def test_find_nas_download_falls_back_to_folder_contents(tmp_path):
+    pack = tmp_path / "some-pack"
+    pack.mkdir()
+    (pack / "ABC-123.mp4").write_bytes(b"x" * 10)
+    (pack / "XYZ-456.mp4").write_bytes(b"x" * 20)
+
+    item, parent = og.find_nas_download(tmp_path, "ABC-123")
+
+    assert item == pack
+    assert parent == tmp_path
+
+
+def test_find_nas_download_prefers_name_match_over_contents(tmp_path):
+    named = tmp_path / "ABC-123"
+    named.mkdir()
+    (named / "video.mp4").write_bytes(b"x" * 5)
+
+    pack = tmp_path / "some-pack"
+    pack.mkdir()
+    (pack / "ABC-123.mp4").write_bytes(b"x" * 50)
+
+    item, _ = og.find_nas_download(tmp_path, "ABC-123")
+
+    assert item == named
+
+
+def _make_organize_fixture(tmp_path, monkeypatch):
+    monkeypatch.setattr(og, "_MIN_VIDEO_BYTES", 1)
+    monkeypatch.setattr(og, "_STABILITY_WINDOW_SEC", 0)
+
+    mw_root = tmp_path / "MostWanted"
+    lib_root = tmp_path / "JAV"
+    nas_root = tmp_path / "UnScraper"
+    for d in (mw_root, lib_root, nas_root):
+        d.mkdir()
+
+    wanted_dir = mw_root / "ABC-123 标题"
+    wanted_dir.mkdir()
+    (wanted_dir / "movie.nfo").write_text(
+        "<movie><title>标题</title><premiered>2026-12-01</premiered></movie>",
+        encoding="utf-8",
+    )
+
+    pack = nas_root / "some-pack"
+    pack.mkdir()
+    (pack / "ABC-123.mp4").write_bytes(b"a" * 10)
+    # 体积更大的「其它车牌」视频 —— 旧逻辑会把它当正片搬走
+    (pack / "XYZ-456.mp4").write_bytes(b"b" * 30)
+    return mw_root, lib_root, nas_root, pack
+
+
+def test_organize_movie_moves_only_matching_video(tmp_path, monkeypatch):
+    mw_root, lib_root, nas_root, pack = _make_organize_fixture(tmp_path, monkeypatch)
+
+    result = og.organize_movie("ABC-123", mw_root, lib_root, nas_root)
+
+    assert result["ok"] is True
+    assert result["other_codes"] == ["XYZ-456"]
+    assert result["videos_moved"] == 1
+    assert result["nas_source_removed"] is False
+    assert "XYZ-456" in (result["warning"] or "")
+
+    dest = lib_root / "2026-12" / "ABC-123 标题"
+    assert [p.name for p in dest.glob("*.mp4")] == ["ABC-123 标题.mp4"]
+    # 本车视频已搬走，其它车视频原样留在下载包
+    assert not (pack / "ABC-123.mp4").exists()
+    assert (pack / "XYZ-456.mp4").exists()
+
+
+def test_organize_movie_dry_run_matches_execution(tmp_path, monkeypatch):
+    mw_root, lib_root, nas_root, pack = _make_organize_fixture(tmp_path, monkeypatch)
+
+    result = og.organize_movie("ABC-123", mw_root, lib_root, nas_root, dry_run=True)
+
+    assert result["dry_run"] is True
+    assert result["other_codes"] == ["XYZ-456"]
+    assert any("other_code:XYZ-456" in line for line in result["plan"])
+    # 预览不动文件
+    assert (pack / "ABC-123.mp4").exists()
