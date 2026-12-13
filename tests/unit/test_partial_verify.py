@@ -101,7 +101,7 @@ def stub_probe(monkeypatch):
             "height": 1080,
         }, ""
 
-    def _decode(path, *, start=None, tail_seconds=15, length=3.0, timeout=180):
+    def _decode(path, *, start=None, tail_seconds=15, length=3.0, duration=None, timeout=180):
         label = "tail" if start is None else "head" if float(start) < 60 else "mid"
         if state["fail_window"] == label:
             return False, "Invalid NAL unit size"
@@ -150,6 +150,24 @@ class TestVerifyPartial:
         v = verify_partial(make_sparse(tmp_path / "x.mp4.part"))
         assert v.ok is False
         assert "全零块" in v.reasons[0]
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+    def test_nonfinite_duration_rejected(self, tmp_path, stub_probe, bad):
+        """nan/inf 参与比较恒为 False，绝不能漏过时长门槛（还会让 int() 抛异常）。"""
+        stub_probe["duration"] = bad
+        v = verify_partial(make_sparse(tmp_path / "x.mp4.part"))
+        assert v.ok is False
+        assert "时长非法" in v.reasons[0]
+
+    def test_zero_scan_read_error_is_failure(self, tmp_path, stub_probe, monkeypatch):
+        """零块扫描读不出来 = 无法确认完整，必须判失败而不是当成没有空洞。"""
+        def boom(*args, **kwargs):
+            raise OSError("WinError 59")
+
+        monkeypatch.setattr(partials, "zero_blocks", boom)
+        v = verify_partial(make_sparse(tmp_path / "x.mp4.part"))
+        assert v.ok is False
+        assert "零块扫描读取失败" in v.reasons[0]
 
 
 class TestVerifyCache:
@@ -236,13 +254,106 @@ class TestOrganizerIntegration:
         assert real == []
         assert rejected[0]["reason"].startswith("partial_incomplete:")
 
-    def test_move_uses_real_extension(self, tmp_path):
+    def test_move_uses_real_extension(self, tmp_path, monkeypatch):
         src_dir = tmp_path / "dl"
         dst_dir = tmp_path / "lib"
         p = make_sparse(src_dir / "ABC-123.mp4.part", 1)
         dst_dir.mkdir()
+        # _move_videos 对 .part 会在落位前再校验一次
+        monkeypatch.setattr(
+            org,
+            "verify_partial_cached",
+            lambda path: PartialVerdict(path=str(path), ok=True, duration=7200.0),
+        )
         stats = org._move_videos([p], "ABC-123", "标题", dst_dir)
         assert stats["errors"] == []
         names = [x.name for x in dst_dir.iterdir()]
         assert names == ["ABC-123 标题.mp4"]
         assert not p.exists()
+
+    def test_failed_partial_recheck_blocks_move(self, tmp_path, monkeypatch):
+        """校验后文件被下载器改过：落位前复查失败 → 不搬、源保留。"""
+        src_dir = tmp_path / "dl"
+        dst_dir = tmp_path / "lib"
+        p = make_sparse(src_dir / "ABC-123.mp4.part", 1)
+        dst_dir.mkdir()
+        monkeypatch.setattr(
+            org,
+            "verify_partial_cached",
+            lambda path: PartialVerdict(path=str(path), ok=False, reasons=["发现全零块"]),
+        )
+        stats = org._move_videos([p], "ABC-123", "标题", dst_dir)
+        assert stats["moved"] == []
+        assert "复查未通过" in stats["errors"][0]["error"]
+        assert p.exists()
+        assert not any(dst_dir.iterdir())
+
+    def test_same_size_different_content_keeps_source(self, tmp_path):
+        """目标同名同大小但内容不同 → 保留源并报 exists_conflict。"""
+        src_dir = tmp_path / "dl"
+        dst_dir = tmp_path / "lib"
+        dst_dir.mkdir()
+        p = make_sparse(src_dir / "ABC-123.mp4", 1)
+        dst = dst_dir / "ABC-123 标题.mp4"
+        dst.write_bytes(b"\x01" * p.stat().st_size)
+        assert org._same_content_quick(p, dst) is False
+        stats = org._move_videos([p], "ABC-123", "标题", dst_dir)
+        assert stats["skipped"][0]["reason"] == "exists_conflict"
+        assert p.exists(), "内容不同绝不能删源"
+
+    def test_same_content_removes_duplicate_source(self, tmp_path):
+        src_dir = tmp_path / "dl"
+        dst_dir = tmp_path / "lib"
+        dst_dir.mkdir()
+        p = make_sparse(src_dir / "ABC-123.mp4", 1)
+        dst = dst_dir / "ABC-123 标题.mp4"
+        dst.write_bytes(p.read_bytes())
+        stats = org._move_videos([p], "ABC-123", "标题", dst_dir)
+        assert stats["skipped"][0]["reason"] == "exists_source_removed"
+        assert not p.exists()
+
+
+# ── CLI 过滤 / 缓存过期 ─────────────────────────────────────────────────────
+
+
+class TestIterPartials:
+    def test_single_file_respects_code_filter(self, tmp_path):
+        p = make_sparse(tmp_path / "ABC-123.mp4.part", 1)
+        assert list(partials.iter_partials(p, code="ABC-123")) == [p]
+        assert list(partials.iter_partials(p, code="XYZ-999")) == []
+
+    def test_single_file_respects_min_size(self, tmp_path):
+        p = make_sparse(tmp_path / "ABC-123.mp4.part", 1)
+        assert list(partials.iter_partials(p, min_size=2 * MB)) == []
+        assert list(partials.iter_partials(p, min_size=1)) == [p]
+
+
+class TestCacheExpiry:
+    def test_failed_verdict_expires(self, tmp_path, monkeypatch):
+        calls = []
+
+        def fake_verify(path, **kwargs):
+            calls.append(path)
+            return PartialVerdict(path=str(path), ok=False, reasons=["尾部解码失败"])
+
+        partials.clear_cache()
+        monkeypatch.setattr(partials, "verify_partial", fake_verify)
+        monkeypatch.setattr(partials, "_FAILED_VERDICT_TTL", 0.0)
+        p = make_sparse(tmp_path / "q.mp4.part", 1)
+        verify_partial_cached(p)
+        verify_partial_cached(p)
+        assert len(calls) == 2, "失败结果过期后应重新校验"
+
+    def test_success_verdict_stays_cached(self, tmp_path, monkeypatch):
+        calls = []
+
+        def fake_verify(path, **kwargs):
+            calls.append(path)
+            return PartialVerdict(path=str(path), ok=True, duration=7000)
+
+        partials.clear_cache()
+        monkeypatch.setattr(partials, "verify_partial", fake_verify)
+        p = make_sparse(tmp_path / "r.mp4.part", 1)
+        verify_partial_cached(p)
+        verify_partial_cached(p)
+        assert len(calls) == 1

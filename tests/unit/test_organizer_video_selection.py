@@ -227,7 +227,8 @@ class TestConcurrentMove:
 
             res = _move_videos([src], "MOVIE-001", "タイトル", dst)
             assert len(res["moved"]) == 0
-            assert res["skipped"][0]["reason"] == "exists"
+            # 目标存在但内容不同 → 跳过并报 exists_conflict（同大小才可能是重复副本）
+            assert res["skipped"][0]["reason"] in ("exists", "exists_conflict")
             assert existing.read_bytes() == b"ORIGINAL", "原文件不能被覆盖"
 
 

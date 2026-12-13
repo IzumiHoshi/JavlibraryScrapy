@@ -214,7 +214,9 @@ def find_nas_download_candidates(
             for f in entry.iterdir():
                 if f.is_symlink() or not f.is_file():
                     continue
-                if f.suffix.lower() not in _VIDEO_EXTS:
+                # 带 .part/.xltd 后缀的候选也要算进来：文件夹名不带车牌、
+                # 只有「视频 + 未完成后缀」时，否则内容匹配永远发现不了它。
+                if not _is_video_candidate(f):
                     continue
                 if not _name_matches(f.name, code_u, expand_ranges=False):
                     continue
@@ -505,13 +507,14 @@ def _pick_download_for_code(
     *,
     errors: Optional[List[str]] = None,
     accept_partials: bool = False,
-    verified_out: Optional[List[Dict[str, Any]]] = None,
+    partial_deadline: Optional[float] = None,
 ) -> Tuple[
     Optional[Path],
     List[Path],
     List[Path],
     List[str],
     List[Dict[str, str]],
+    List[Dict[str, Any]],
 ]:
     """选出「本车可用正片」所在的下载项，并返回分组结果。
 
@@ -520,15 +523,28 @@ def _pick_download_for_code(
     没有本车可用视频时，返回第一个候选的诊断（``selected`` 为空），供调用方
     给出「只有其它车牌 / 只有广告或未下完」的具体原因。
 
-    Returns ``(item, selected, others, other_codes, rejected)``。
+    Returns ``(item, selected, others, other_codes, rejected, verified)``；
+    ``verified`` 只包含**最终被选中**的 .part 校验记录（探索性分类产生的
+    其它记录不会混进结果）。
     """
     candidates = find_nas_download_candidates(nas_root, code_u, errors=errors)
     first: Optional[
-        Tuple[Path, List[Path], List[Path], List[str], List[Dict[str, str]]]
+        Tuple[
+            Path,
+            List[Path],
+            List[Path],
+            List[str],
+            List[Dict[str, str]],
+            List[Dict[str, Any]],
+        ]
     ] = None
     for cand in candidates:
+        cand_verified: List[Dict[str, Any]] = []
         videos, rejected = _select_best_videos(
-            cand, accept_partials=accept_partials, verified_out=verified_out
+            cand,
+            accept_partials=accept_partials,
+            verified_out=cand_verified,
+            partial_deadline=partial_deadline,
         )
         folder_matched = _name_matches(cand.name, code_u, expand_ranges=cand.is_dir())
         selected, others, other_codes = _split_videos_by_code(
@@ -539,12 +555,14 @@ def _pick_download_for_code(
                 _has_ambiguous_range(cand.name) if cand.is_dir() else False
             ),
         )
+        selected_names = {v.name for v in selected}
+        verified = [r for r in cand_verified if r.get("name") in selected_names]
         if first is None:
-            first = (cand, selected, others, other_codes, rejected)
+            first = (cand, selected, others, other_codes, rejected, verified)
         if selected:
-            return cand, selected, others, other_codes, rejected
+            return cand, selected, others, other_codes, rejected, verified
     if first is None:
-        return None, [], [], [], []
+        return None, [], [], [], [], []
     return first
 
 
@@ -633,8 +651,14 @@ def _scan_videos(d: Path) -> Tuple[List[Path], bool]:
     # os.walk 对「目录不存在」会静默返回空列表而不报错，那样就分不清「真的空了」
     # 和「路径没了」。先显式确认顶层可访问；不存在按「无视频、扫描完整」处理
     # （没有东西可删，也就不存在误删）。
-    if not _safe_exists(d):
-        return found, True
+    # 但 stat 抛 OSError（SMB 抖动）必须当「扫描不完整」：调用方会因此保留源目录，
+    # 绝不能在读不出来的时候判成「空目录」再删掉。
+    try:
+        if not d.exists():
+            return found, True
+    except OSError as e:
+        logger.warning(f"无法确认目录是否存在：{d}（{e}）—— 按扫描不完整处理")
+        return found, False
     if not os.access(d, os.R_OK):
         logger.warning(f"目录不可读：{d} —— 按保守策略保留")
         return found, False
@@ -695,6 +719,10 @@ def _videos_remaining(
 # 只做「拒绝入队」，不删除任何文件 —— 源目录的清理仍走原有流程。
 
 _MIN_VIDEO_BYTES = 100 * 1024 * 1024  # 100 MB
+
+# 「完整 .part」校验的总预算（秒）：共享盘很慢时，别让整理请求为了几个候选文件
+# 卡上几分钟。超预算后剩下的候选一律按「未下完」处理，源目录保留。
+_PARTIAL_VERIFY_BUDGET_SEC = 180.0
 
 # 「未下完」判定所需的最小体积变化观察窗口。若文件在窗口内仍在增长，视为下载中。
 _STABILITY_WINDOW_SEC = 2.0
@@ -768,6 +796,7 @@ def _classify_videos(
     *,
     accept_partials: bool = False,
     verified_out: Optional[List[Dict[str, Any]]] = None,
+    partial_deadline: Optional[float] = None,
 ) -> Tuple[List[Path], List[Dict[str, str]]]:
     """把候选视频分成「正片」和「被拒」两组。
 
@@ -815,13 +844,19 @@ def _classify_videos(
             if _is_growing(v, size):
                 rejected.append({"name": name, "reason": "still_growing"})
                 continue
+            # 总预算用完就停止校验（共享盘很慢时别把整理拖成几分钟）
+            if partial_deadline is not None and time.monotonic() > partial_deadline:
+                rejected.append({"name": name, "reason": "partial_verify_deadline"})
+                continue
             verdict = verify_partial_cached(v)
             if not verdict.ok:
                 rejected.append(
                     {"name": name, "reason": f"partial_incomplete:{verdict.short_reason()}"}
                 )
                 continue
-            if verified_out is not None:
+            if verified_out is not None and not any(
+                rec.get("name") == name for rec in verified_out
+            ):
                 verified_out.append(
                     {
                         "name": name,
@@ -899,6 +934,7 @@ def _select_best_videos(
     *,
     accept_partials: bool = False,
     verified_out: Optional[List[Dict[str, Any]]] = None,
+    partial_deadline: Optional[float] = None,
 ) -> Tuple[List[Path], List[Dict[str, str]]]:
     """从 NAS 下载项里选出真正该搬走的视频。
 
@@ -925,6 +961,7 @@ def _select_best_videos(
             [src] if _is_video_candidate(src) else [],
             accept_partials=accept_partials,
             verified_out=verified_out,
+            partial_deadline=partial_deadline,
         )
 
     if not src.is_dir():
@@ -940,7 +977,10 @@ def _select_best_videos(
             top_videos.append(v)
 
     top_real, top_rejected = _classify_videos(
-        top_videos, accept_partials=accept_partials, verified_out=verified_out
+        top_videos,
+        accept_partials=accept_partials,
+        verified_out=verified_out,
+        partial_deadline=partial_deadline,
     )
     rejected = safety_rejected + top_rejected
     if top_real:
@@ -962,7 +1002,10 @@ def _select_best_videos(
             continue
         try:
             sub_real, sub_rejected = _classify_videos(
-                _collect_videos(sub), accept_partials=accept_partials, verified_out=verified_out
+                _collect_videos(sub),
+                accept_partials=accept_partials,
+                verified_out=verified_out,
+                partial_deadline=partial_deadline,
             )
         except OSError as e:
             # 一个子目录读不了，记录后继续看其它子目录
@@ -985,7 +1028,10 @@ def _select_best_videos(
 
     # 合并后按体积重排，保证跨子目录也选最大
     return _classify_videos(
-        nested_real, accept_partials=accept_partials, verified_out=verified_out
+        nested_real,
+        accept_partials=accept_partials,
+        verified_out=verified_out,
+        partial_deadline=partial_deadline,
     )[0], rejected
 
 
@@ -1106,6 +1152,33 @@ def _safe_exists(path: Path) -> bool:
         return False
 
 
+def _same_content_quick(a: Path, b: Path, *, span: int = 1024 * 1024) -> bool:
+    """宽松但足够用的「同一份文件」判断：头 1MB + 尾 1MB 的 sha256 相同。
+
+    用于 ``_move_videos`` 里「目标已存在，源还要不要删」的判断：只比大小会把
+    「同大小不同内容」的另一个版本误删。读两个 1MB 比全量哈希快得多，且对
+    「不同压制/不同片源」这种同大小场景足够敏感。
+    """
+    try:
+        sa, sb = a.stat().st_size, b.stat().st_size
+    except OSError:
+        return False
+    if sa != sb:
+        return False
+    span = max(1, min(span, sa))
+    try:
+        with a.open("rb") as fa, b.open("rb") as fb:
+            if fa.read(span) != fb.read(span):
+                return False
+            fa.seek(-span, os.SEEK_END)
+            fb.seek(-span, os.SEEK_END)
+            if fa.read(span) != fb.read(span):
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def _copy_nofollow(src: Path, tmp: Path, expected_size: int) -> None:
     """把 ``src`` 复制到 ``tmp``，**不跟随符号链接**，并校验源在复制期间未变化。
 
@@ -1221,12 +1294,15 @@ def _move_videos(
     只搬第一个（已按体积排序的最大正片）；其余候选不搬、不删源。
 
     移动策略（按安全优先级）：
-    1. 目标已存在 → 跳过，**绝不覆盖**；若源与目标同大小，顺手清掉源（上次
-       「落位成功但删源失败」留下的重复副本）。
-    2. 同盘 → 硬链接落位（原子、EEXIST 不覆盖）后删源。
-    3. 跨盘 / 不支持硬链接 → 不跟随符号链接地复制到临时文件，校验源大小
+    1. 目标已存在 → 跳过，**绝不覆盖**；只有「同大小且头尾内容一致」才顺手
+       清掉源（上次「落位成功但删源失败」留下的重复副本），否则保留源并报
+       ``exists_conflict``，绝不同大小就假定相同。
+    2. 带 ``.part`` 后缀的源：搬之前**再校验一次**内容完整性（缓存按大小+mtime
+       失效），落位后确认源在搬移期间没有被继续写入，变了就撤销目标。
+    3. 同盘 → 硬链接落位（原子、EEXIST 不覆盖）后删源。
+    4. 跨盘 / 不支持硬链接 → 不跟随符号链接地复制到临时文件，校验源大小
        未变，再独占安装到目标，最后确认后才删源。
-    4. 复制失败 / 源在复制期间被继续写入 → 保留源、撤销目标，记录 errors。
+    5. 复制失败 / 源在复制期间被继续写入 → 保留源、撤销目标，记录 errors。
 
     返回：
       {
@@ -1249,8 +1325,11 @@ def _move_videos(
     dst_name = f"{code} {safe_title}{ext}"
     dst = dst_dir / dst_name
 
+    is_partial = is_partial_video_name(primary.name)
+
     if _safe_exists(dst):
-        # 上次可能已落位但删源失败：同大小则清理源，避免永久重复副本。
+        # 上次可能已落位但删源失败：**同大小且头尾内容一致**才清理源。
+        # 只比大小是不够的：同大小的不同版本（不同压制/不同码率）会被误删。
         reason = "exists"
         try:
             if (
@@ -1258,19 +1337,36 @@ def _move_videos(
                 and not _is_symlink(primary)
                 and not _is_symlink(dst)
                 and primary.stat().st_size == dst.stat().st_size
+                and _same_content_quick(primary, dst)
             ):
                 primary.unlink()
                 reason = "exists_source_removed"
+            elif _safe_exists(primary):
+                reason = "exists_conflict"
         except OSError:
             pass
         out["skipped"].append({"src": str(primary), "reason": reason})
         return out
+
+    if is_partial:
+        # 校验发生在分类阶段，落位前再确认一次（缓存键含大小+mtime：
+        # 文件若被下载器改过，会重新走完整校验）
+        recheck = verify_partial_cached(primary)
+        if not recheck.ok:
+            out["errors"].append(
+                {
+                    "src": str(primary),
+                    "error": f"搬移前复查未通过：{recheck.short_reason()}",
+                }
+            )
+            return out
 
     try:
         st = primary.lstat()
         if stat.S_ISLNK(st.st_mode):
             raise OSError(errno.ELOOP, f"源文件是符号链接，拒绝搬移：{primary}")
         expected_size = st.st_size
+        expected_mtime = st.st_mtime_ns
 
         try:
             # 同盘：硬链接落位（原子且绝不覆盖）
@@ -1299,6 +1395,26 @@ def _move_videos(
                 except OSError:
                     pass
                 raise OSError(errno.ELOOP, f"落位后目标是符号链接，已拒绝：{dst}")
+            if is_partial:
+                # 下载器可能在校验/落位期间继续写：源一旦变了，库里的副本就不是
+                # 被校验过的那份 —— 撤销目标、保留源，等下次重试。
+                try:
+                    now = primary.stat()
+                except OSError as e:
+                    try:
+                        dst.unlink()
+                    except OSError:
+                        pass
+                    raise OSError(errno.EIO, f"落位后无法确认源文件状态：{e}") from e
+                if now.st_size != expected_size or now.st_mtime_ns != expected_mtime:
+                    try:
+                        dst.unlink()
+                    except OSError:
+                        pass
+                    raise OSError(
+                        errno.EIO,
+                        "校验后源文件仍在变化（下载器可能仍在写入），已撤销目标并保留源文件",
+                    )
             try:
                 primary.unlink()
             except OSError as e:
@@ -1489,13 +1605,26 @@ def organize_movie(
     plan: List[str] = []
     # 通过「内容完整性校验」的 .part 文件（accept_complete_partials=True 时）
     verified_partials: List[Dict[str, Any]] = []
+    # 校验总预算：共享盘很慢时提前停止校验，避免整理请求被拖成几分钟
+    partial_deadline: Optional[float] = (
+        time.monotonic() + _PARTIAL_VERIFY_BUDGET_SEC
+        if accept_complete_partials
+        else None
+    )
 
     def _add_plan(msg: str) -> None:
         plan.append(msg)
         logger.info(f"[DRY-RUN] {msg}")
     code_norm = (code or "").strip().upper()
     if not code_norm:
-        return {"ok": False, "code": code_norm, "error": "空车牌", "dry_run": dry_run}
+        return {
+            "ok": False,
+            "code": code_norm,
+            "error": "空车牌",
+            "verified_partials": verified_partials,
+            "dry_run": dry_run,
+            "verified_partials": verified_partials,
+        }
 
     # 1) 找 wanted 目录
     wanted_dir = find_wanted_folder(Path(mw_root), code_norm)
@@ -1504,6 +1633,7 @@ def organize_movie(
             "ok": False,
             "code": code_norm,
             "error": f"wanted 目录里没找到 {code_norm} 文件夹",
+            "verified_partials": verified_partials,
             "dry_run": dry_run,
         }
 
@@ -1539,6 +1669,7 @@ def organize_movie(
             "ok": False,
             "code": code_norm,
             "error": f"无法确定 {code_norm} 的标题（缺 movie.nfo 且 JavBus 也抓不到）",
+            "verified_partials": verified_partials,
             "dry_run": dry_run,
         }
 
@@ -1569,6 +1700,7 @@ def organize_movie(
                 "code": code_norm,
                 "dest_folder": str(dest_dir),
                 "error": f"目标目录已存在且有视频（{dest_dir.name}），跳过",
+                "verified_partials": verified_partials,
                 "dry_run": dry_run,
             }
         # 只有元数据的空壳目录 → 继续走，允许补齐视频
@@ -1598,12 +1730,19 @@ def organize_movie(
                     _add_plan(f"[copy] {src_file.name} -> {dest_dir / src_file.name}")
         # NAS 下载（与执行路径共用 _pick_download_for_code：多候选逐个尝试 + 多车牌分组）
         scan_errors: List[str] = []
-        nas_item, videos, other_videos, other_codes, rejected = _pick_download_for_code(
+        (
+            nas_item,
+            videos,
+            other_videos,
+            other_codes,
+            rejected,
+            verified_partials,
+        ) = _pick_download_for_code(
             Path(nas_download_path),
             code_norm,
             errors=scan_errors,
             accept_partials=accept_complete_partials,
-            verified_out=verified_partials,
+            partial_deadline=partial_deadline,
         )
         if nas_item is None:
             if scan_errors:
@@ -1713,6 +1852,7 @@ def organize_movie(
                 moved=planned_move,
             ),
             "error": None,
+            "verified_partials": verified_partials,
             "dry_run": True,
             "verified_partials": verified_partials,
             "plan": plan,
@@ -1727,12 +1867,19 @@ def organize_movie(
 
     # 5) 找 NAS 上的下载项（按候选逐个尝试，选第一个有可用本车视频的）
     scan_errors: List[str] = []
-    nas_item, videos, other_videos, other_codes, rejected = _pick_download_for_code(
+    (
+        nas_item,
+        videos,
+        other_videos,
+        other_codes,
+        rejected,
+        verified_partials,
+    ) = _pick_download_for_code(
         Path(nas_download_path),
         code_norm,
         errors=scan_errors,
         accept_partials=accept_complete_partials,
-        verified_out=verified_partials,
+        partial_deadline=partial_deadline,
     )
     if nas_item is None:
         if scan_errors:
@@ -1757,6 +1904,7 @@ def organize_movie(
                 ),
                 "retryable": True,
                 "error": None,
+                "verified_partials": verified_partials,
                 "dry_run": dry_run,
             }
         return {
@@ -1773,6 +1921,7 @@ def organize_movie(
             "nas_source": None,
             "nas_source_removed": False,
             "warning": f"未在 NAS 下载目录找到 {code_norm} 的下载文件",
+            "verified_partials": verified_partials,
             "dry_run": dry_run,
         }
 
@@ -1819,6 +1968,7 @@ def organize_movie(
             ),
             "retryable": True,
             "error": None,
+            "verified_partials": verified_partials,
             "dry_run": dry_run,
         }
 
@@ -1864,6 +2014,7 @@ def organize_movie(
             # already_organized 挡住
             "retryable": True,
             "error": None,
+            "verified_partials": verified_partials,
             "dry_run": dry_run,
         }
 
@@ -1906,6 +2057,7 @@ def organize_movie(
             ),
             "retryable": True,
             "error": None,
+            "verified_partials": verified_partials,
             "dry_run": dry_run,
         }
 
