@@ -16,16 +16,21 @@
 
 设计要点：
 - 同车牌多份下载：选**最大**的视频文件（避免下载到不完整的 partial 文件）
+- 多车牌下载包：按文件名里的车牌只搬**本车**的视频；其它车的候选保留在下载目录。
+  若整个下载项里只有别的车牌（没有本车视频），**宁可不搬**也不搬错片，返回
+  retryable=True 并提示发现的其它车牌（``other_codes``）。
 - 目标目录已存在：跳过（不覆盖用户数据），返回 ok=False + reason=already_organized
 - 视频命名：``<CARID> <title>.<ext>``（与 MovieExporter / library_scanner 一致）
 - 文件夹检测：候选是 dir 且含视频文件 → 当作"下载的是文件夹"处理
 """
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import re
 import shutil
+import stat
 import time
 import uuid
 from datetime import datetime
@@ -38,15 +43,43 @@ from javlibraryscrapy.library.scanner import (
     VIDEO_EXTENSIONS,
 )
 from javlibraryscrapy.utils.fanart import split_poster_from_fanart
-from javlibraryscrapy.utils.filesave import rename, write_xml
+from javlibraryscrapy.utils.filesave import write_xml
 
 logger = logging.getLogger("library_organizer")
 
 
 _VIDEO_EXTS = VIDEO_EXTENSIONS
 
-# 在 NAS 目录里匹配车牌的辅助正则（实际匹配走 _name_matches 子串）
-_CARID_RE = re.compile(r"([A-Z]{1,6}\d*|\d{2}[A-Z]+)[-_. ]?(\d{3,4})", re.IGNORECASE)
+# 文件名里「像车牌」的片段（ABC-123 / T28-001 / 20ID-020 / ABP-12345；
+# 兼容 . _ 空格分隔；也接受 normalize_carid 允许的单字母前缀 / 任意位后缀）。
+# 「一个下载文件夹里有多个车牌」时靠它区分本车视频和其它车视频，避免搬错片。
+_CARID_TOKEN_RE = re.compile(
+    r"(?<![A-Z0-9])([A-Z]{1,10}\d*|\d{2,4}[A-Z]{2,})[-_. ]([0-9]{1,8})(?![0-9])",
+    re.IGNORECASE,
+)
+
+# 无分隔符写法（IPZZ907 / SNOS458）：normalize_carid 也接受这种格式。
+_COMPACT_CARID_RE = re.compile(
+    r"(?<![A-Z0-9])([A-Z]{2,6})([0-9]{2,6})(?![0-9])",
+    re.IGNORECASE,
+)
+
+# 画质 / 编码数字：紧跟在字母后面时不是车牌后缀（1080p、x264 之类）
+_CARID_QUALITY_DIGITS = frozenset(
+    {"1080", "720", "2160", "1440", "480", "576", "264", "265", "1280", "1920", "3840"}
+)
+
+# 站点名前缀特征：``hhd800.com@...`` / ``xxx.xyz@...`` —— 紧跟 .com. / .xyz@
+_SITE_NAME_SUFFIX_RE = re.compile(r"[.][A-Z]{2,5}[.@]", re.IGNORECASE)
+
+# 常见视频标签：长得像车牌，但其实是画质 / 编码 / 分卷标记（不算「其它车牌」）
+_CARID_FALSE_PREFIXES = frozenset(
+    {
+        "HD", "SD", "FHD", "UHD", "HDR", "CD", "DISC", "PART", "VOL",
+        # x264-1080p / x265-1080p 之类编码标签
+        "X264", "X265", "H264", "H265", "AVC", "HEVC", "XVID", "DIVX",
+    }
+)
 
 
 class OrganizeError(RuntimeError):
@@ -108,49 +141,281 @@ def month_bucket(release_date: str, fallback_now: bool = True) -> str:
     return "unknown"
 
 
+def _record_scan_error(errors: Optional[List[str]], message: str) -> None:
+    """记录 NAS 扫描失败：写日志 + 追加到调用方的错误列表（若提供）。"""
+    logger.warning(message)
+    if errors is not None:
+        errors.append(message)
+
+
+def find_nas_download_candidates(
+    nas_root: Path,
+    code: str,
+    *,
+    errors: Optional[List[str]] = None,
+) -> List[Path]:
+    """返回 NAS 下载目录里所有**可能**属于 ``code`` 的下载项（按优先级）。
+
+    顺序：先「顶层名字匹配」的候选（体积大的在前），再「内容匹配」的候选
+    （文件夹第一层有含该车牌的视频；体积大的在前）。调用方应逐个尝试，
+    才能在第一个候选没有可用正片时自动退到下一个可用副本。
+
+    ``errors`` 传入列表时，枚举 / 读取失败会追加进去：调用方据此区分
+    「目录读不了」（应返回可重试的失败）与「确实没有下载」。
+
+    符号链接 / 目录联接一律跳过，且内容匹配的视频必须 resolve 后仍在
+    ``nas_root`` 内 —— 防止把下载目录之外的文件搬进库。
+    """
+    if not nas_root.exists() or not nas_root.is_dir():
+        return []
+
+    code_u = code.upper()
+    name_hits: List[Tuple[Path, int]] = []
+    try:
+        for entry in nas_root.iterdir():
+            if entry.is_symlink():
+                continue
+            if not _name_matches(entry.name, code_u):
+                continue
+            name_hits.append((entry, _entry_size(entry)))
+    except OSError as e:
+        _record_scan_error(errors, f"无法枚举 NAS 下载目录 {nas_root}: {e}")
+        return []
+
+    name_hits.sort(key=lambda p_s: (-p_s[1], p_s[0].name.lower()))
+    if name_hits:
+        return [p for p, _ in name_hits]
+
+    # 第二轮：按内容找（文件夹名不带车牌，但第一层视频文件名带）
+    try:
+        entries = list(nas_root.iterdir())
+    except OSError as e:
+        _record_scan_error(errors, f"无法枚举 NAS 下载目录 {nas_root}: {e}")
+        return []
+
+    content_hits: List[Tuple[Path, int]] = []
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        best_size = -1
+        try:
+            for f in entry.iterdir():
+                if f.is_symlink() or not f.is_file():
+                    continue
+                if f.suffix.lower() not in _VIDEO_EXTS:
+                    continue
+                if not _name_matches(f.name, code_u):
+                    continue
+                if not _is_within(f, nas_root):
+                    continue
+                try:
+                    size = f.stat().st_size
+                except OSError:
+                    size = 0
+                best_size = max(best_size, size)
+        except OSError as e:
+            # 单个下载项读不了：记录后继续看其它候选（不能当作「不存在」）
+            _record_scan_error(errors, f"无法读取 NAS 下载项 {entry}: {e}")
+            continue
+        if best_size >= 0:
+            content_hits.append((entry, best_size))
+
+    content_hits.sort(key=lambda p_s: (-p_s[1], p_s[0].name.lower()))
+    return [p for p, _ in content_hits]
+
+
 def find_nas_download(
     nas_root: Path,
     code: str,
+    *,
+    errors: Optional[List[str]] = None,
 ) -> Tuple[Optional[Path], Optional[Path]]:
-    """在 NAS 下载目录里找含车牌的下载项。
+    """兼容旧接口：返回优先级最高的候选 ``(item_path, parent_path)``。
 
-    返回 ``(item_path, parent_path)``：
-    - ``item_path`` 是匹配的目录或文件路径
-    - ``parent_path`` 是它所在的父目录（用于日志）
-
-    选择策略：
-    - 文件和目录都参与匹配（不区分）
-    - 同车牌多份候选 → 选**最大**的视频文件（避免下载到 partial / metadata-only 文件）
-    - 大小相同时按路径名字典序（稳定）
+    完整候选列表见 :func:`find_nas_download_candidates`；需要「第一个候选不
+    可用时换下一个」的调用方应使用 :func:`_pick_download_for_code`。
     """
-    if not nas_root.exists() or not nas_root.is_dir():
-        return None, None
-
-    code_u = code.upper()
-    candidates: List[Tuple[Path, int]] = []  # (path, size_bytes)
-    try:
-        for entry in nas_root.iterdir():
-            if not _name_matches(entry.name, code_u):
-                continue
-            size = _entry_size(entry)
-            candidates.append((entry, size))
-    except OSError as e:
-        logger.warning(f"无法枚举 NAS 目录 {nas_root}: {e}")
-        return None, None
-
+    candidates = find_nas_download_candidates(nas_root, code, errors=errors)
     if not candidates:
         return None, None
+    return candidates[0], nas_root
 
-    # 选最大；同大小按名字典序
-    candidates.sort(key=lambda p_s: (-p_s[1], p_s[0].name.lower()))
-    best, _ = candidates[0]
-    return best, nas_root
+
+def _norm_carid(cid: str) -> str:
+    """车牌规范化：大写、分隔符统一、后缀去前导 0。
+
+    ``AVOP-00127`` / ``AVOP_00127`` / ``AVOP00127`` 都归一成 ``AVOP-127``
+    （与 normalize_carid / utils.car 的口径一致）。
+    """
+    if not cid:
+        return ""
+    s = cid.strip().upper().replace("_", "-")
+    prefix, sep, num = s.partition("-")
+    if sep and num.isdigit():
+        return f"{prefix}-{int(num)}"
+    m = re.fullmatch(r"([A-Z]+)([0-9]+)", s)
+    if m:
+        return f"{m.group(1)}-{int(m.group(2))}"
+    return s
 
 
 def _name_matches(name: str, code_u: str) -> bool:
-    """任务名 / 文件名 是否含车牌（前缀匹配，容错 ./-/_ 分隔符）。"""
-    upper = name.upper().replace(".", "-")
-    return code_u in upper.split() or code_u in upper.replace(" ", "-")
+    """文件名 / 目录名是否属于 ``code_u``。
+
+    能抽出车牌片段时按**完整车牌**比较（``ABC-123`` 不会命中 ``ABC-1234``）；
+    抽不出车牌片段时（``video.mp4`` 等）退回带边界的子串匹配，同时兼容
+    无分隔符写法（``IPZZ907``）。
+    """
+    ids = _carids_in_name(name)
+    if ids:
+        target = _norm_carid(code_u)
+        return target in {_norm_carid(cid) for cid in ids}
+
+    upper = name.upper().replace(".", "-").replace("_", "-")
+    if re.search(r"(?<![A-Z0-9])" + re.escape(code_u.upper()) + r"(?![0-9])", upper):
+        return True
+    # 无分隔符写法：去掉分隔符后带边界比较（IPZZ907 / SNOS458）
+    compact_target = re.sub(r"[-_. ]", "", code_u.upper())
+    compact_name = re.sub(r"[-_. ]", "", upper)
+    return (
+        re.search(
+            r"(?<![A-Z0-9])" + re.escape(compact_target) + r"(?![0-9])",
+            compact_name,
+        )
+        is not None
+    )
+
+
+def _carids_in_name(name: str) -> set:
+    """从文件名里抽出所有「像车牌」的片段（统一大写，形如 ``ABC-123``）。
+
+    覆盖 ``normalize_carid`` 接受的格式：带分隔符（``ABC-123`` / ``ABC.123`` /
+    ``ABC_123``）和无分隔符（``ABC123`` / ``IPZZ907``）。排除画质/编码数字
+    （``1080p``、``x264``）与站点名前缀（``hhd800.com@...``）。
+    ``video.mp4`` 这类没有车牌的返回空集。
+    """
+    if not name:
+        return set()
+    upper = name.upper()
+    out: set = set()
+
+    for m in _CARID_TOKEN_RE.finditer(upper):
+        prefix, digits = m.group(1), m.group(2)
+        if prefix in _CARID_FALSE_PREFIXES:
+            continue
+        # 单字母前缀 + 画质数字（C-1080）不是车牌
+        if len(prefix) == 1 and digits in _CARID_QUALITY_DIGITS:
+            continue
+        out.add(f"{prefix}-{digits}")
+
+    for m in _COMPACT_CARID_RE.finditer(upper):
+        prefix, digits = m.group(1), m.group(2)
+        if prefix in _CARID_FALSE_PREFIXES:
+            continue
+        if digits in _CARID_QUALITY_DIGITS:
+            continue
+        # 紧跟 .com. / .xyz@ 等 → 站点名前缀，不是车牌
+        if _SITE_NAME_SUFFIX_RE.match(upper[m.end():m.end() + 6]):
+            continue
+        out.add(f"{prefix}-{digits}")
+
+    return out
+
+
+def _video_matches_code(name: str, code_u: str) -> bool:
+    """文件名是否属于 ``code_u`` 这部车。
+
+    能抽出车牌片段时按**完整车牌**比较（避免 ``ABP-123`` 误命中 ``ABP-1234``）；
+    抽不出车牌时退回 ``_name_matches``（兼容无车牌文件名 / 无分隔符写法）。
+    """
+    ids = _carids_in_name(name)
+    if ids:
+        target = _norm_carid(code_u)
+        return target in {_norm_carid(cid) for cid in ids}
+    return _name_matches(name, code_u)
+
+
+def _split_videos_by_code(
+    videos: List[Path],
+    code_u: str,
+    folder_matched: bool,
+) -> Tuple[List[Path], List[Path], List[str]]:
+    """把候选视频分成「属于本车」和「其它车牌」。
+
+    返回 ``(selected, others, other_codes)``：
+    - ``selected``：属于本车的视频（交给 ``_move_videos`` 再选最大的那部）
+    - ``others``：属于其它车牌 / 认不出车牌的剩余视频（不搬、不删）
+    - ``other_codes``：``others`` 里能识别的其它车牌（排序后，用于日志/前端提示）
+
+    规则：
+    1. 有本车候选 → 只搬本车的，其它车的留下（目录因此不会被删）
+    2. 没有本车候选、但能认出别的车牌 → 返回空 + 其它车牌（**宁可不动，也不搬错片**）
+    3. 完全认不出车牌（``video.mp4`` 等）且下载项目录名已匹配本车 → 沿用旧行为
+       （按体积选最大），不因为文件名没车牌就放弃
+    """
+    target = _norm_carid(code_u)
+    matching: List[Path] = []
+    others: List[Path] = []
+    for v in videos:
+        (matching if _video_matches_code(v.name, code_u) else others).append(v)
+
+    other_raw = {
+        cid
+        for v in others
+        for cid in _carids_in_name(v.name)
+        if _norm_carid(cid) != target
+    }
+    # 同一部车可能同时被识别成 ABC-123 / ABC123，按规范化去重后只展示一个
+    other_by_norm: Dict[str, str] = {}
+    for cid in sorted(other_raw):
+        other_by_norm.setdefault(_norm_carid(cid), cid)
+    other_codes = sorted(other_by_norm.values())
+    if matching:
+        return matching, others, other_codes
+    if other_codes:
+        return [], others, other_codes
+    # 文件名里认不出车牌：只有「下载项目录名已经匹配本车」时才沿用旧行为
+    return (list(videos) if folder_matched else []), others, []
+
+
+def _pick_download_for_code(
+    nas_root: Path,
+    code_u: str,
+    *,
+    errors: Optional[List[str]] = None,
+) -> Tuple[
+    Optional[Path],
+    List[Path],
+    List[Path],
+    List[str],
+    List[Dict[str, str]],
+]:
+    """选出「本车可用正片」所在的下载项，并返回分组结果。
+
+    逐个尝试 ``find_nas_download_candidates`` 的候选：第一个能分出本车视频的
+    就用它（避免只挑体积最大的候选、结果它只有广告/别的车牌）。全部候选都
+    没有本车可用视频时，返回第一个候选的诊断（``selected`` 为空），供调用方
+    给出「只有其它车牌 / 只有广告或未下完」的具体原因。
+
+    Returns ``(item, selected, others, other_codes, rejected)``。
+    """
+    candidates = find_nas_download_candidates(nas_root, code_u, errors=errors)
+    first: Optional[
+        Tuple[Path, List[Path], List[Path], List[str], List[Dict[str, str]]]
+    ] = None
+    for cand in candidates:
+        videos, rejected = _select_best_videos(cand)
+        folder_matched = _name_matches(cand.name, code_u)
+        selected, others, other_codes = _split_videos_by_code(
+            videos, code_u, folder_matched
+        )
+        if first is None:
+            first = (cand, selected, others, other_codes, rejected)
+        if selected:
+            return cand, selected, others, other_codes, rejected
+    if first is None:
+        return None, [], [], [], []
+    return first
 
 
 def _entry_size(entry: Path) -> int:
@@ -458,15 +723,28 @@ def _select_best_videos(src: Path) -> Tuple[List[Path], List[Dict[str, str]]]:
 
     Returns ``(real, rejected)``；``real`` 为空表示「还没有可搬的正片」。
     """
+    if src.is_symlink():
+        return [], [{"name": src.name, "reason": "symlink"}]
+
     if src.is_file():
         return _classify_videos([src] if src.suffix.lower() in _VIDEO_EXTS else [])
 
     if not src.is_dir():
         return [], []
 
-    real, rejected = _classify_videos(_collect_videos(src))
-    if real:
-        return real, rejected
+    # 顶层候选：符号链接 / resolve 到下载项之外的文件一律拒绝（防止搬库外文件）
+    safety_rejected: List[Dict[str, str]] = []
+    top_videos: List[Path] = []
+    for v in _collect_videos(src):
+        if v.is_symlink() or not _is_within(v, src):
+            safety_rejected.append({"name": v.name, "reason": "symlink_or_outside"})
+        else:
+            top_videos.append(v)
+
+    top_real, top_rejected = _classify_videos(top_videos)
+    rejected = safety_rejected + top_rejected
+    if top_real:
+        return top_real, rejected
 
     # 顶层没有正片 → 扫一层子目录，但**收集全部**子目录的候选后再统一排序
     nested_real: List[Path] = []
@@ -491,9 +769,11 @@ def _select_best_videos(src: Path) -> Tuple[List[Path], List[Dict[str, str]]]:
         rejected.extend(
             {"name": f"{sub.name}/{r['name']}", "reason": r["reason"]} for r in sub_rejected
         )
-        # 候选必须仍在下载项内部（防线：软链文件 / 挂载点逃逸）
+        # 候选必须仍在下载项内部，且自身不能是符号链接
         for v in sub_real:
-            if _is_within(v, src):
+            if v.is_symlink():
+                rejected.append({"name": f"{sub.name}/{v.name}", "reason": "symlink"})
+            elif _is_within(v, src):
                 nested_real.append(v)
             else:
                 rejected.append({"name": f"{sub.name}/{v.name}", "reason": "outside_download_item"})
@@ -601,6 +881,118 @@ def _ensure_fanart_and_poster(dst_dir: Path, out: Dict[str, int]) -> None:
             logger.warning(f"派生 poster 失败 {fanart}: {e}")
 
 
+def _is_symlink(path: Path) -> bool:
+    """``path`` 自身是否是符号链接（不跟随）。"""
+    try:
+        return stat.S_ISLNK(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
+def _copy_nofollow(src: Path, tmp: Path, expected_size: int) -> None:
+    """把 ``src`` 复制到 ``tmp``，**不跟随符号链接**，并校验源在复制期间未变化。
+
+    选片与复制之间，下载目录里的文件可能被下载器继续写入、或被替换成指向
+    下载项之外的符号链接。这里用 ``O_NOFOLLOW`` 打开 fd（再用 fstat 挡一次
+    symlink），复制后比对源文件大小 —— 任何变化都报错并保留源文件，绝不
+    复制一个「半截」视频后把源删掉。
+    """
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd: Optional[int] = os.open(str(src), flags)
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, f"源文件是符号链接，拒绝复制：{src}")
+        with os.fdopen(fd, "rb") as fsrc:
+            fd = None  # 交给 fdopen 关闭
+            with open(tmp, "wb") as fdst:
+                shutil.copyfileobj(fsrc, fdst, length=1024 * 1024)
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    try:
+        current = src.lstat()
+    except OSError as e:
+        raise OSError(
+            getattr(e, "errno", None) or errno.EIO, f"复制后源文件不可读：{src}"
+        ) from e
+    if stat.S_ISLNK(current.st_mode) or current.st_size != expected_size:
+        raise OSError(
+            errno.EIO,
+            f"复制过程中源文件发生变化（期望 {expected_size} bytes，实际 {current.st_size}），"
+            f"已保留源文件",
+        )
+    if tmp.stat().st_size != expected_size:
+        raise OSError(
+            errno.EIO,
+            f"复制后大小不匹配（{tmp.stat().st_size} != {expected_size}），已保留源文件",
+        )
+
+
+def _install_noclobber(tmp: Path, dst: Path) -> None:
+    """把 ``tmp`` 安装到 ``dst``，且**绝不覆盖**已存在的 dst。
+
+    优先硬链接（原子；EEXIST 即表示并发写入者已落位）。文件系统不支持硬
+    链接时退回「独占创建 + 复制」——仍然不会覆盖别人的文件。
+    """
+    try:
+        os.link(tmp, dst)
+        return
+    except FileExistsError:
+        raise
+    except OSError:
+        pass
+
+    try:
+        out_fd: Optional[int] = os.open(
+            str(dst), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        )
+    except FileExistsError:
+        raise
+    try:
+        with os.fdopen(out_fd, "wb") as out:
+            out_fd = None
+            with open(tmp, "rb") as inp:
+                shutil.copyfileobj(inp, out, length=1024 * 1024)
+        shutil.copystat(tmp, dst)
+    finally:
+        if out_fd is not None:
+            try:
+                os.close(out_fd)
+            except OSError:
+                pass
+
+
+def _remove_source_after_copy(src: Path, dst: Path, expected_size: int) -> None:
+    """落位后删源；删之前再确认源没有被继续写入。
+
+    若源在复制/落位期间发生变化（下载器仍在写），撤销刚落位的不完整 dst
+    并报错，保留源文件等下次重试。
+    """
+    try:
+        current = src.lstat()
+    except OSError:
+        return  # 源已经不在了（并发删除），无需再删
+    if stat.S_ISLNK(current.st_mode) or current.st_size != expected_size:
+        try:
+            dst.unlink()
+        except OSError:
+            pass
+        raise OSError(
+            errno.EIO,
+            f"源文件在落位期间继续变化（期望 {expected_size} bytes，实际 {current.st_size}），"
+            f"已撤销目标并保留源文件",
+        )
+    try:
+        src.unlink()
+    except OSError as e:
+        raise OSError(getattr(e, "errno", None) or errno.EIO, f"删除源文件失败：{e}") from e
+
+
 def _move_videos(
     videos: List[Path],
     code: str,
@@ -609,14 +1001,16 @@ def _move_videos(
 ) -> Dict[str, Any]:
     """把视频文件移到 ``dst_dir`` 并重命名为 ``<CARID> <title>.<ext>``。
 
-    **只搬第一个（已按体积排序的最大正片）** —— 这是修复的核心。
-    历史 bug：对所有候选用同一个目标文件名，枚举顺序靠前的广告片先占位，
-    真片被当成重复跳过（库中留存 11.6 MB 广告片就是这条路径）。
+    只搬第一个（已按体积排序的最大正片）；其余候选不搬、不删源。
 
-    其余候选不搬走、不删源，留在 NAS 由原有清理流程处理；它们会记进
-    ``skipped`` 便于前端/日志审计。
+    移动策略（按安全优先级）：
+    1. 目标已存在 → 跳过，**绝不覆盖**；若源与目标同大小，顺手清掉源（上次
+       「落位成功但删源失败」留下的重复副本）。
+    2. 同盘 → 硬链接落位（原子、EEXIST 不覆盖）后删源。
+    3. 跨盘 / 不支持硬链接 → 不跟随符号链接地复制到临时文件，校验源大小
+       未变，再独占安装到目标，最后确认后才删源。
+    4. 复制失败 / 源在复制期间被继续写入 → 保留源、撤销目标，记录 errors。
 
-    同名文件已存在 → 跳过（保留旧的，可能是用户的其他版本）。
     返回：
       {
         "moved":     [{"src": "...", "dst": "..."}, ...],   # 至多 1 条
@@ -627,55 +1021,78 @@ def _move_videos(
     out: Dict[str, Any] = {"moved": [], "skipped": [], "errors": []}
     dst_dir.mkdir(parents=True, exist_ok=True)
 
-    # 取出本次唯一的正片（videos 已由 _select_best_videos 过滤并按体积排序）
     if not videos:
         return out
     primary, extras = videos[0], videos[1:]
-
-    # 其余合格候选也不搬：多版本并存会让目录含义模糊，且旧行为已证实有害。
     for extra in extras:
         out["skipped"].append({"src": str(extra), "reason": "not_primary"})
 
     ext = primary.suffix.lower()
-    # 文件名清洗：去掉非法字符（Windows 不允许 <>:"/\|?*）
     safe_title = re.sub(r'[<>:"/\\|?*]', "_", title).strip()
     dst_name = f"{code} {safe_title}{ext}"
     dst = dst_dir / dst_name
+
+    if dst.exists():
+        # 上次可能已落位但删源失败：同大小则清理源，避免永久重复副本。
+        reason = "exists"
+        try:
+            if (
+                primary.exists()
+                and not _is_symlink(primary)
+                and not _is_symlink(dst)
+                and primary.stat().st_size == dst.stat().st_size
+            ):
+                primary.unlink()
+                reason = "exists_source_removed"
+        except OSError:
+            pass
+        out["skipped"].append({"src": str(primary), "reason": reason})
+        return out
+
     try:
-        if dst.exists():
+        st = primary.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, f"源文件是符号链接，拒绝搬移：{primary}")
+        expected_size = st.st_size
+
+        try:
+            # 同盘：硬链接落位（原子且绝不覆盖）
+            os.link(primary, dst)
+        except FileExistsError:
             out["skipped"].append({"src": str(primary), "reason": "exists"})
             return out
-        # 跨盘移动（NAS -> 本地盘）：先 copy 再 unlink，避免 rename 跨盘失败。
-        # 并发保护：两个整理请求可能同时通过 dst.exists() 检查，随后都走 copy2
-        # 写同一个目标文件 → 内容互相覆盖导致损坏。做法是**先写唯一临时文件**，
-        # 全部写完后再原子 rename 到 dst；rename(exist_ok=False) 保证只有一个
-        # 请求能成功落地，另一个收到 FileExistsError 并按 exists 跳过。
-        try:
-            rename(primary, dst)  # 同盘用 rename（快且原子）
         except OSError:
+            # 跨盘 / 文件系统不支持硬链接 → 安全复制 + 独占落位
             tmp = dst_dir / f".{dst_name}.{os.getpid()}.{uuid.uuid4().hex}.part"
             try:
-                shutil.copy2(primary, tmp)
-                # 原子落位：若 dst 已被并发请求创建，这里会抛 FileExistsError。
-                # 优先用硬链接（POSIX 下 O_EXCL 语义），不支持时回退到 rename。
-                if hasattr(os, "link"):
-                    os.link(tmp, dst)
-                else:
-                    tmp.rename(dst)
+                _copy_nofollow(primary, tmp, expected_size)
+                _install_noclobber(tmp, dst)
             finally:
-                # 无论成败都清理临时文件，避免残留
                 try:
                     if tmp.exists():
                         tmp.unlink()
                 except OSError:
                     pass
+            _remove_source_after_copy(primary, dst, expected_size)
+        else:
+            # 硬链接成功：dst 与源同 inode（后续写入会同时可见）
+            if _is_symlink(dst):
+                try:
+                    dst.unlink()
+                except OSError:
+                    pass
+                raise OSError(errno.ELOOP, f"落位后目标是符号链接，已拒绝：{dst}")
             try:
                 primary.unlink()
-            except OSError:
-                pass  # copy 成功，源文件删不掉也不致命
+            except OSError as e:
+                raise OSError(
+                    getattr(e, "errno", None) or errno.EIO, f"删除源文件失败：{e}"
+                ) from e
+
+        if not dst.exists():
+            raise OSError(errno.EIO, f"移动后目标文件不存在：{dst}")
         out["moved"].append({"src": str(primary), "dst": str(dst)})
     except FileExistsError:
-        # 并发请求已先落地同一个目标名 → 本请求按「已存在」跳过，不覆盖
         out["skipped"].append({"src": str(primary), "reason": "exists"})
     except OSError as e:
         out["errors"].append({"src": str(primary), "error": str(e)})
@@ -935,6 +1352,9 @@ def organize_movie(
     if dry_run:
         # dry_run 路径：只列计划，不实际写盘 / 不触发回调
         _add_plan(f"[mkdir] {dest_dir}")
+        # 多车牌分组的结果（找不到下载项时保持空，供返回体使用）
+        other_codes: List[str] = []
+        other_videos: List[Path] = []
         # 列出 wanted 元数据文件将复制哪些（用 set 去重：movie.nfo 同时匹配
         # "movie.nfo" 和 "*.nfo" 两个 pattern，必须 dedupe 避免 plan 里出现两次）
         planned_files: set[str] = set()
@@ -949,21 +1369,42 @@ def organize_movie(
                 if src_file.is_file() and src_file.name not in planned_files:
                     planned_files.add(src_file.name)
                     _add_plan(f"[copy] {src_file.name} -> {dest_dir / src_file.name}")
-        # NAS 下载
-        nas_item, _ = find_nas_download(Path(nas_download_path), code_norm)
+        # NAS 下载（与执行路径共用 _pick_download_for_code：多候选逐个尝试 + 多车牌分组）
+        scan_errors: List[str] = []
+        nas_item, videos, other_videos, other_codes, rejected = _pick_download_for_code(
+            Path(nas_download_path), code_norm, errors=scan_errors
+        )
         if nas_item is None:
-            _add_plan(f"[scan] 未在 NAS 下载目录找到 {code_norm} 的下载文件")
+            if scan_errors:
+                _add_plan(
+                    f"[scan] 读取 NAS 下载目录失败：{scan_errors[0]}（稍后可重试）"
+                )
+            else:
+                _add_plan(f"[scan] 未在 NAS 下载目录找到 {code_norm} 的下载文件")
         else:
             src_was_dir = nas_item.is_dir()
             if src_was_dir:
-                _add_plan(f"[move-folder] {nas_item} -> {dest_dir}")
-            videos, rejected = _select_best_videos(nas_item)
+                _add_plan(f"[scan] 下载项：{nas_item}")
             for r in rejected:
                 _add_plan(f"[skip] {r['name']}  ({r['reason']})")
-            if not videos:
-                _add_plan(
-                    f"[wait] {nas_item.name} 里没有合格正片（全部是广告/预告/未下完），不会搬任何视频"
+            for v in other_videos:
+                ids = sorted(
+                    cid
+                    for cid in _carids_in_name(v.name)
+                    if _norm_carid(cid) != _norm_carid(code_norm)
                 )
+                reason = ",".join(ids) if ids else "no_code_in_name"
+                _add_plan(f"[skip] {v.name}  (other_code:{reason})")
+            if not videos:
+                if other_codes:
+                    _add_plan(
+                        f"[wait] {nas_item.name} 里没有 {code_norm} 的视频"
+                        f"（发现其它车牌：{', '.join(other_codes)}），不会搬任何视频"
+                    )
+                else:
+                    _add_plan(
+                        f"[wait] {nas_item.name} 里没有合格正片（全部是广告/预告/未下完），不会搬任何视频"
+                    )
             else:
                 # 只搬最大的那部正片 —— 与 _move_videos 的行为一致
                 v = videos[0]
@@ -1015,6 +1456,9 @@ def organize_movie(
             "videos_skipped": 0,
             "nas_source": str(nas_item) if nas_item else None,
             "nas_source_removed": False,
+            # 多车牌下载包：本车候选被搬走，其它车候选保留
+            "other_codes": other_codes,
+            "other_code_videos": [v.name for v in other_videos],
             "error": None,
             "dry_run": True,
             "plan": plan,
@@ -1027,11 +1471,36 @@ def organize_movie(
         f"{files_stats['skipped']} 个已存在跳过"
     )
 
-    # 5) 找 NAS 上的下载项
-    nas_item, nas_parent = find_nas_download(
-        Path(nas_download_path), code_norm
+    # 5) 找 NAS 上的下载项（按候选逐个尝试，选第一个有可用本车视频的）
+    scan_errors: List[str] = []
+    nas_item, videos, other_videos, other_codes, rejected = _pick_download_for_code(
+        Path(nas_download_path), code_norm, errors=scan_errors
     )
     if nas_item is None:
+        if scan_errors:
+            # 目录读不了 ≠ 没有下载：要返回可重试的失败，别伪装成「元数据已整理」
+            logger.warning(f"[{code_norm}] 读取 NAS 下载目录失败：{scan_errors[0]}")
+            return {
+                "ok": False,
+                "code": code_norm,
+                "wanted_folder": str(wanted_dir),
+                "dest_folder": str(dest_dir),
+                "month": month,
+                "files_copied": files_stats["copied"],
+                "files_skipped": files_stats["skipped"],
+                "files_errored": files_stats["errors"],
+                "videos_moved": 0,
+                "videos_skipped": 0,
+                "nas_source": None,
+                "nas_source_removed": False,
+                "warning": (
+                    f"读取 NAS 下载目录失败（{scan_errors[0]}），未整理视频；"
+                    f"源目录已保留，可稍后重试"
+                ),
+                "retryable": True,
+                "error": None,
+                "dry_run": dry_run,
+            }
         return {
             "ok": True,  # 元数据已复制成功（只是没找到视频）
             "code": code_norm,
@@ -1049,14 +1518,50 @@ def organize_movie(
             "dry_run": dry_run,
         }
 
-    # 6) 收集视频文件 + 移动 + 重命名
+    # 6) 分组结果（本车 / 其它车牌）已由上一步给出；只搬本车视频
     src_was_dir = nas_item.is_dir()
-    videos, rejected = _select_best_videos(nas_item)
     if rejected:
         logger.info(
             f"[{code_norm}] 已跳过 {len(rejected)} 个非正片候选："
             + ", ".join(f"{r['name']}({r['reason']})" for r in rejected[:5])
         )
+    if other_codes:
+        logger.info(
+            f"[{code_norm}] 下载项里发现其它车牌：{', '.join(other_codes)}；"
+            f"只搬本车视频，其余 {len(other_videos)} 个候选保留在下载目录"
+        )
+
+    if not videos and other_codes:
+        # 下载项里能认出别的车牌，但没有本车的视频：宁可不动，也不把别的车搬进本车库。
+        logger.warning(
+            f"[{code_norm}] 下载项里没有本车视频（发现其它车牌 {', '.join(other_codes)}），"
+            f"未搬任何文件，保留源目录：{nas_item}"
+        )
+        return {
+            "ok": False,
+            "code": code_norm,
+            "wanted_folder": str(wanted_dir),
+            "dest_folder": str(dest_dir),
+            "month": month,
+            "files_copied": files_stats["copied"],
+            "files_skipped": files_stats["skipped"],
+            "files_errored": files_stats["errors"],
+            "videos_moved": 0,
+            "videos_skipped": len(other_videos) + len(rejected),
+            "videos_errored": 0,
+            "nas_source": str(nas_item),
+            "nas_source_removed": False,
+            "other_codes": other_codes,
+            "other_code_videos": [v.name for v in other_videos],
+            "rejected_videos": rejected,
+            "warning": (
+                f"下载项里没有 {code_norm} 的视频（发现其它车牌：{', '.join(other_codes)}），"
+                f"未搬任何文件；源目录已保留，可稍后重试"
+            ),
+            "retryable": True,
+            "error": None,
+            "dry_run": dry_run,
+        }
 
     if not videos:
         # 目录里没有任何合格正片（只剩广告 / 预告 / 未下完）。
@@ -1101,6 +1606,42 @@ def organize_movie(
         f"[{code_norm}] 视频移动：{len(move_stats['moved'])} 个移动，"
         f"{len(move_stats['skipped'])} 个跳过，{len(move_stats['errors'])} 个失败"
     )
+
+    if move_stats["errors"]:
+        # 搬移失败绝不当成功：库里可能没有视频（源文件已保留），返回可重试失败，
+        # 让前端不要把卡片标成「已整理」。
+        logger.warning(
+            f"[{code_norm}] 视频搬移失败：{move_stats['errors'][0]['error']}"
+        )
+        return {
+            "ok": False,
+            "code": code_norm,
+            "wanted_folder": str(wanted_dir),
+            "dest_folder": str(dest_dir),
+            "month": month,
+            "files_copied": files_stats["copied"],
+            "files_skipped": files_stats["skipped"],
+            "files_errored": files_stats["errors"],
+            "videos_moved": len(move_stats["moved"]),
+            "videos_skipped": (
+                len(move_stats["skipped"]) + len(rejected) + len(other_videos)
+            ),
+            "videos_errored": len(move_stats["errors"]),
+            "nas_source": str(nas_item),
+            "nas_source_removed": False,
+            "other_codes": other_codes,
+            "other_code_videos": [v.name for v in other_videos],
+            "rejected_videos": rejected,
+            "skipped_videos": move_stats["skipped"],
+            "errors": move_stats["errors"],
+            "warning": (
+                f"{code_norm} 视频搬移失败（{move_stats['errors'][0]['error']}），"
+                f"源目录已保留，可稍后重试"
+            ),
+            "retryable": True,
+            "error": None,
+            "dry_run": dry_run,
+        }
 
     # 7) 清理源（如果是文件夹）
     #
@@ -1176,14 +1717,25 @@ def organize_movie(
         "files_skipped": files_stats["skipped"],
         "files_errored": files_stats["errors"],
         "videos_moved": len(move_stats["moved"]),
-        # 跳过数 = 移动阶段跳过 + 被质量门拒掉的候选，让调用方看到全貌
-        "videos_skipped": len(move_stats["skipped"]) + len(rejected),
+        # 跳过数 = 移动阶段跳过 + 被质量门拒掉的候选 + 其它车牌的候选，让调用方看到全貌
+        "videos_skipped": len(move_stats["skipped"]) + len(rejected) + len(other_videos),
         "videos_errored": len(move_stats["errors"]),
         "nas_source": str(nas_item),
         "nas_source_removed": source_removed,
         # 暴露被拒候选及原因，前端/API 可以看到「哪些文件被过滤、为什么」
         "rejected_videos": rejected,
         "skipped_videos": move_stats["skipped"],
+        # 多车牌下载包：只搬本车视频，其它车的候选原样保留在下载目录
+        "other_codes": other_codes,
+        "other_code_videos": [v.name for v in other_videos],
+        "warning": (
+            (
+                f"下载项里还包含其它车牌：{', '.join(other_codes)}；"
+                f"只搬走 {code_norm} 的视频，其余文件保留在下载目录"
+            )
+            if other_codes
+            else None
+        ),
         "error": None,
         "dry_run": dry_run,
     }

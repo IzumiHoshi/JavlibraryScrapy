@@ -1198,25 +1198,41 @@ export async function initWanted() {
         renderCardInPlace(code);
         return;
       }
+
+      // 后端 ok:false = 没搬任何视频（只有其它车牌 / 只有广告或未下完 / 目录读不了）。
+      // 不能当作整理成功，否则卡片会错误显示「已整理」并隐藏整理入口。
+      if (data.ok === false) {
+        toast(`${code} 未整理：${data.warning || data.error || '未找到可用视频'}`, true);
+        btn.disabled = false;
+        btn.textContent = orig;
+        loadStatusCountsOnly();
+        return;
+      }
+
       if (data.warning) {
         // 元数据复制了但没找到 NAS 视频 → 部分成功
-        const videoNote = data.videos_moved > 0
+        const videoNote = (data.videos_moved || 0) > 0
           ? `，已移 ${data.videos_moved} 个视频`
           : ''; // 没找到视频是 warning 一部分，不重复说
-        toast(`${code} 部分完成：复制 ${data.files_copied} 个文件${videoNote}（${data.warning}）`);
+        const otherNote = (data.other_codes && data.other_codes.length)
+          ? `，下载项里还有其它车牌 ${data.other_codes.join('、')}`
+          : '';
+        toast(`${code} 部分完成：复制 ${data.files_copied} 个文件${videoNote}${otherNote}（${data.warning}）`);
       } else {
         const parts = [];
         if (data.files_copied > 0) parts.push(`复制 ${data.files_copied} 个文件`);
         if (data.videos_moved > 0) parts.push(`移 ${data.videos_moved} 个视频`);
+        if (data.other_codes && data.other_codes.length) {
+          parts.push(`其它车牌 ${data.other_codes.join('、')} 未搬`);
+        }
         if (data.nas_source_removed) parts.push('清理源文件夹');
         toast(`${code} 整理完成（${parts.join('，') || '0 变更'}）`);
       }
 
-      // 关键：把卡片的 m.local_exists 置 true，徽章自然变紫色「📁 已整理」，
-      // 右上角的「本地已有」也会亮起（refetchBtnHtml 在 local_exists=true 时
-      // 不再显示 ↻ 按钮，因为已经入库不需要再 refetch JavBus）
+      // 关键：只有真的搬了视频才算入库；纯元数据 / 没找到视频不算，否则卡片会
+      // 错误地显示「📁 已整理」并隐藏「整理」入口。
       const i = movies.findIndex((x) => x.code === code);
-      if (i >= 0) movies[i].local_exists = true;
+      if (i >= 0 && Number(data.videos_moved || 0) > 0) movies[i].local_exists = true;
       renderCardInPlace(code);
       // 整理成功 → 该车从「已下载」转到「已整理」，刷新 status chips 的 count
       loadStatusCountsOnly();
