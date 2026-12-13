@@ -112,6 +112,7 @@ def _make_organize_fixture(tmp_path, monkeypatch):
 
 def test_organize_movie_moves_only_matching_video(tmp_path, monkeypatch):
     mw_root, lib_root, nas_root, pack = _make_organize_fixture(tmp_path, monkeypatch)
+    target_bytes = (pack / "ABC-123.mp4").read_bytes()
 
     result = og.organize_movie("ABC-123", mw_root, lib_root, nas_root)
 
@@ -122,7 +123,10 @@ def test_organize_movie_moves_only_matching_video(tmp_path, monkeypatch):
     assert "XYZ-456" in (result["warning"] or "")
 
     dest = lib_root / "2026-12" / "ABC-123 标题"
-    assert [p.name for p in dest.glob("*.mp4")] == ["ABC-123 标题.mp4"]
+    dest_video = dest / "ABC-123 标题.mp4"
+    assert dest_video.exists()
+    # 目标文件内容必须就是 ABC-123 的视频，而不是其它车的
+    assert dest_video.read_bytes() == target_bytes
     # 本车视频已搬走，其它车视频原样留在下载包
     assert not (pack / "ABC-123.mp4").exists()
     assert (pack / "XYZ-456.mp4").exists()
@@ -136,5 +140,54 @@ def test_organize_movie_dry_run_matches_execution(tmp_path, monkeypatch):
     assert result["dry_run"] is True
     assert result["other_codes"] == ["XYZ-456"]
     assert any("other_code:XYZ-456" in line for line in result["plan"])
-    # 预览不动文件
+    # 预览必须明确列出本车视频将被搬走并重命名
+    assert any("[move+rename] ABC-123.mp4" in line for line in result["plan"])
+    # 预览不能建目标目录、也不能动源文件
+    assert not (lib_root / "2026-12" / "ABC-123 标题").exists()
     assert (pack / "ABC-123.mp4").exists()
+    assert (pack / "XYZ-456.mp4").exists()
+
+
+def test_name_matches_requires_complete_code():
+    # ABC-123 不能命中 ABC-1234（前缀匹配旧实现会误选）
+    assert og._name_matches("ABC-1234", "ABC-123") is False
+    assert og._name_matches("hhd800.com@ABC-123-C.mp4", "ABC-123") is True
+    # 下划线 / 无分隔符写法
+    assert og._name_matches("ABC_123.mp4", "ABC-123") is True
+    assert og._name_matches("IPZZ907.mp4", "IPZZ-907") is True
+    assert og._name_matches("IPZZ9074.mp4", "IPZZ-907") is False
+
+
+def test_codec_and_quality_tags_are_not_car_codes():
+    assert og._carids_in_name("video-x264-1080p.mkv") == set()
+    assert og._carids_in_name("movie-x265-1080p.mp4") == set()
+    assert og._carids_in_name("ABC-123-HD-1080p.mkv") == {"ABC-123"}
+
+
+def test_carid_normalization_strips_leading_zeros():
+    assert og._norm_carid("AVOP-00127") == "AVOP-127"
+    assert og._video_matches_code("AVOP-00127.mp4", "AVOP-127") is True
+
+
+def test_pick_download_skips_unusable_larger_candidate(tmp_path, monkeypatch):
+    monkeypatch.setattr(og, "_MIN_VIDEO_BYTES", 1)
+    monkeypatch.setattr(og, "_STABILITY_WINDOW_SEC", 0)
+
+    nas_root = tmp_path / "UnScraper"
+    nas_root.mkdir()
+
+    # 更大的候选：本车视频还在下载（.part 标记）→ 不可用
+    pack_a = nas_root / "pack-a"
+    pack_a.mkdir()
+    (pack_a / "ABC-123.mp4").write_bytes(b"a" * 30)
+    (pack_a / "ABC-123.mp4.part").write_bytes(b"p" * 1)
+
+    # 较小的候选：可用的本车视频
+    pack_b = nas_root / "pack-b"
+    pack_b.mkdir()
+    (pack_b / "ABC-123.mp4").write_bytes(b"b" * 10)
+
+    item, selected, _, _, _ = og._pick_download_for_code(nas_root, "ABC-123")
+
+    assert item == pack_b
+    assert [p.name for p in selected] == ["ABC-123.mp4"]
