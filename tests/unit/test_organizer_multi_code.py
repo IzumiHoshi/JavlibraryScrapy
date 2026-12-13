@@ -195,12 +195,12 @@ def test_site_names_do_not_produce_fake_codes():
     assert og._carids_in_name("PLUS18GAMES.mp4") == set()
 
 
-def test_single_file_with_multiple_codes_is_organizable(tmp_path, monkeypatch):
-    """下载项本身是「一个文件、文件名含多个车牌」时也要能按本车整理。"""
+def test_single_file_item_is_organizable(tmp_path, monkeypatch):
+    """下载项本身是单个文件（一个文件 = 一个车牌）时正常匹配。"""
     monkeypatch.setattr(og, "_MIN_VIDEO_BYTES", 1)
     monkeypatch.setattr(og, "_STABILITY_WINDOW_SEC", 0)
 
-    f = tmp_path / "ABC-123_XYZ-456.mp4"
+    f = tmp_path / "ABC-123.mp4"
     f.write_bytes(b"x" * 10)
 
     item, selected, others, other_codes, _ = og._pick_download_for_code(
@@ -209,25 +209,12 @@ def test_single_file_with_multiple_codes_is_organizable(tmp_path, monkeypatch):
 
     assert item == f
     assert selected == [f]
-    assert other_codes == ["XYZ-456"]
+    assert others == []
+    assert other_codes == []
 
 
-def test_single_range_file_matches_intermediate_code(tmp_path, monkeypatch):
-    """单个文件用范围命名（ABC-123~125.mp4）时，中间车牌 124 也能匹配。"""
-    monkeypatch.setattr(og, "_MIN_VIDEO_BYTES", 1)
-    monkeypatch.setattr(og, "_STABILITY_WINDOW_SEC", 0)
-
-    f = tmp_path / "ABC-123~125.mp4"
-    f.write_bytes(b"x" * 10)
-
-    item, selected, _, other_codes, _ = og._pick_download_for_code(tmp_path, "ABC-124")
-
-    assert item == f
-    assert selected == [f]
-    assert other_codes == ["ABC-123", "ABC-125"]
-
-
-def _make_single_file_fixture(tmp_path, monkeypatch):
+def test_organize_single_file_item_end_to_end(tmp_path, monkeypatch):
+    """单个文件下载项（一个车牌）能正常整理，不产生多车牌 warning。"""
     monkeypatch.setattr(og, "_MIN_VIDEO_BYTES", 1)
     monkeypatch.setattr(og, "_STABILITY_WINDOW_SEC", 0)
 
@@ -244,47 +231,20 @@ def _make_single_file_fixture(tmp_path, monkeypatch):
         encoding="utf-8",
     )
 
-    src = nas_root / "ABC-123_XYZ-456.mp4"
-    payload = b"multi-code-file"
+    src = nas_root / "ABC-123.mp4"
+    payload = b"single-file"
     src.write_bytes(payload)
-    return mw_root, lib_root, nas_root, src, payload
-
-
-def test_organize_single_file_with_multiple_codes_end_to_end(tmp_path, monkeypatch):
-    """端到端：单个文件含多个车牌时，按本车整理并提示「文件已移走」的限制。"""
-    mw_root, lib_root, nas_root, src, payload = _make_single_file_fixture(
-        tmp_path, monkeypatch
-    )
 
     result = og.organize_movie("ABC-123", mw_root, lib_root, nas_root)
 
     assert result["ok"] is True
     assert result["videos_moved"] == 1
-    assert result["other_codes"] == ["XYZ-456"]
-    warning = result["warning"] or ""
-    assert "该下载文件本身包含多个车牌" in warning
-    assert "文件已移走" in warning
-    assert "其它车牌无法再从它整理" in warning
+    assert result["other_codes"] == []
+    assert result["warning"] is None
 
     dest = lib_root / "2026-12" / "ABC-123 标题" / "ABC-123 标题.mp4"
     assert dest.read_bytes() == payload
     assert not src.exists()
-
-
-def test_organize_single_file_dry_run_reports_limitation(tmp_path, monkeypatch):
-    """dry-run 也要提示「单文件多车牌、实际整理会移走文件」的限制。"""
-    mw_root, lib_root, nas_root, src, _ = _make_single_file_fixture(
-        tmp_path, monkeypatch
-    )
-
-    result = og.organize_movie("ABC-123", mw_root, lib_root, nas_root, dry_run=True)
-
-    assert result["dry_run"] is True
-    assert result["other_codes"] == ["XYZ-456"]
-    assert "实际整理会移走该文件" in (result["warning"] or "")
-    assert any("[warn]" in line and "多个车牌" in line for line in result["plan"])
-    # 预览不搬文件
-    assert src.exists()
 
 
 def test_carid_normalization_strips_leading_zeros():
@@ -453,10 +413,36 @@ def test_ambiguous_range_folder_does_not_guess_video(tmp_path, monkeypatch):
     assert set(others) == set(files)
 
 
-def test_multi_code_warning_for_skipped_file():
+def test_multi_code_warning_for_remaining_files():
     msg = og._multi_code_warning(
-        "ABC-123", ["XYZ-456"], src_was_dir=False, moved=False, other_videos=[]
+        "ABC-123", ["XYZ-456"], other_videos=[Path("XYZ-456.mp4")]
     )
     assert msg is not None
-    assert "本次未搬走该文件" in msg
-    assert "其它车牌仍可从该文件整理" in msg
+    assert "只搬走 ABC-123 的视频" in msg
+    assert "保留在下载目录" in msg
+
+def test_range_named_file_is_not_multi_code(tmp_path, monkeypatch):
+    """范围写法只用于文件夹；单个文件不按范围匹配多个车牌。"""
+    monkeypatch.setattr(og, "_MIN_VIDEO_BYTES", 1)
+    monkeypatch.setattr(og, "_STABILITY_WINDOW_SEC", 0)
+
+    f = tmp_path / "ABC-123~125.mp4"
+    f.write_bytes(b"x" * 10)
+
+    assert og._name_matches("ABC-123~125.mp4", "ABC-125", expand_ranges=False) is False
+    assert og._name_matches("ABC-123~125", "ABC-125", expand_ranges=True) is True
+
+    item, selected, *_ = og._pick_download_for_code(tmp_path, "ABC-125")
+    assert item is None
+    assert selected == []
+
+
+def test_multi_code_warning_when_target_not_moved():
+    msg = og._multi_code_warning(
+        "ABC-123",
+        ["XYZ-456"],
+        other_videos=[Path("XYZ-456.mp4")],
+        moved=False,
+    )
+    assert msg is not None
+    assert "本次未搬走 ABC-123 的视频" in msg
