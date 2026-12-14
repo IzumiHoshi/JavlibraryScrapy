@@ -122,11 +122,11 @@ pwsh scripts/Start-DockerGallery.ps1 -Action Down            # 停容器（卷�
 
 把 JAVLibrary「最想要」列表导出到本地库：每部影片一个文件夹，命名 `<CARID> <title>/`，内含：
 
-- `movie.nfo` —— 从 JAVBus 详情页抓到的完整元数据（Kodi/Plex 兼容）
+- `<CARID> <title>.nfo` —— 从 JAVBus 详情页抓到的完整元数据（与视频同名，极影视/Kodi/Plex 通用）
 - `poster.jpg` —— JAVLibrary 列表的竖版缩略图
 - `fanart.jpg` —— JAVBus 详情页的横版原图
 
-复用 `javlibraryscrapy.scraping.javbus.JavbusSpider` 处理 JAVBus 部分，只覆写 `process_movie` 把 `fanart.png → fanart.jpg`、NFO 改名 `movie.nfo`、不做 poster/fanart 拆分。
+复用 `javlibraryscrapy.scraping.javbus.JavbusSpider` 处理 JAVBus 部分，只覆写 `process_movie` 把 `fanart.png → fanart.jpg`、NFO 与视频同名（`<CARID> <title>.nfo`）、不做 poster/fanart 拆分。
 
 ```bash
 # 读取默认 output/javlibrary_movies.json，导出到 .env 的 MOSTWANTED_LIBRARY_ROOT

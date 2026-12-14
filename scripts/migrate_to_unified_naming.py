@@ -1,13 +1,14 @@
 """把本地影片库迁移到 MovieExporter 的统一命名。
 
-MovieExporter 重构后所有写入都走 ``<CARID> <title>/{movie.nfo, poster.jpg, fanart.jpg, sample_NNN.jpg}``。
+MovieExporter 重构后所有写入都走 ``<CARID> <title>/{<CARID> <title>.nfo, poster.jpg, fanart.jpg, sample_NNN.jpg}``。
 旧版三套实现各用各的命名，会和现在的代码产生冲突（重复下载 / 命名混乱）：
 
     旧实现                                       旧文件                            新文件
-    cli/workflow.py (step3)                      <CARID> <title>.nfo              movie.nfo
     cli/workflow.py (step3)                      fanart.png                       fanart.jpg
     cli/workflow.py (step3)                      poster.png (从 fanart 裁的)      poster.jpg（从 JAVLibrary 下）
     server/services/wanted_refresh.py            cover.jpg                        fanart.jpg
+    NFO（历史 movie.nfo）                        movie.nfo                        <CARID> <title>.nfo
+                                                 ↑ 用 cli.normalize_nfo 迁移
 
 本脚本扫描 library_root 下所有子目录，把上述旧命名重命名成新命名（若新文件已存在则跳过，
 不覆盖）。
@@ -72,14 +73,10 @@ def plan_renames(folder: Path) -> List[Tuple[Path, Path]]:
             continue
         plans.append((src, dst))
 
-    # NFO 重命名：旧版 workflow 用 ``<CARID> <title>.nfo``，新统一用 ``movie.nfo``。
-    # 只在目录里有且仅有一个 ``*.nfo`` 时才重命名（避免误伤多个 NFO 的边角案例）。
-    nfo_files = list(folder.glob("*.nfo"))
-    if len(nfo_files) == 1 and nfo_files[0].name != "movie.nfo":
-        src = nfo_files[0]
-        dst = folder / "movie.nfo"
-        if not dst.exists():
-            plans.append((src, dst))
+    # NFO 不在这里改名：现在的规则是「NFO 与视频同名」（``<CARID> <title>.nfo``），
+    # 与极影视/Kodi/Plex 一致。历史 ``movie.nfo`` 请用
+    #   uv run python -m javlibraryscrapy.cli.normalize_nfo --library-root <库根>
+    # 迁移（默认 dry-run，加 --apply 执行）。
     return plans
 
 

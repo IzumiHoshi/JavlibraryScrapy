@@ -34,7 +34,7 @@
 ## 2. 目标
 
 1. **单一削刮入口**：所有"按车号削刮并写本地库"的需求走 `MovieExporter`
-2. **统一命名**：`<CARID> <title>/{movie.nfo, poster.jpg, fanart.jpg, sample_NNN.jpg}`
+2. **统一命名**：`<CARID> <title>/{<CARID> <title>.nfo, poster.jpg, fanart.jpg, sample_NNN.jpg}`（NFO 与视频同名，极影视/Kodi/Plex 通用）
 3. **统一 poster 来源**：全部从 JAVLibrary 缩略图下载（不再从 fanart 裁剪）
 4. **magnet 集中收集**：每次 export 同步输出 `magnets.json` + `magnets_links.txt`
 
@@ -114,8 +114,8 @@ async def process_movie(self, info: Dict[str, Any]) -> None:
             video_dst = save_dir / f"{carid} {title}{video_src.suffix}"
             shutil.move(str(video_src), str(video_dst))
 
-    # 2. 写 NFO（统一名）
-    write_xml(save_dir / "movie.nfo", info)
+    # 2. 写 NFO（与视频同名：<CARID> <title>.nfo）
+    write_xml(nfo_path_for_folder(save_dir), info)
 
     # 3. fanart.jpg —— JavbusSpider.download_cover 落到 <root>/<carid>.png
     cover_temp = Path(info.get("cover") or "")
@@ -171,7 +171,7 @@ async def process_movie(self, info: Dict[str, Any]) -> None:
 <output_root>/
 ├── <CARID> <title>/                # 每部影片一个子目录
 │   ├── <CARID> <title>.<ext>       # 视频（move_video=True 时）
-│   ├── movie.nfo                   # 统一名
+│   ├── <CARID> <title>.nfo         # 与视频同名（极影视/Kodi/Plex 通用）
 │   ├── poster.jpg                  # JAVLibrary 缩略图（统一来源）
 │   ├── fanart.jpg                  # JAVBus 原图（统一扩展名）
 │   └── sample_NNN.jpg              # JAVBus sample waterfall（NN 从 001 起）
@@ -181,7 +181,8 @@ async def process_movie(self, info: Dict[str, Any]) -> None:
 
 ### 5.1 NFO 文件
 
-`movie.nfo` 通过 `utils.filesave.write_xml(info)` 生成。`info` 是 `JavbusSpider.parse()`
+`<CARID> <title>.nfo`（与视频同名）通过 `utils.filesave.write_xml(info)` 生成，文件名由
+`utils.nfo.nfo_path_for_folder()` 算出。`info` 是 `JavbusSpider.parse()`
 返回的 dict，包含：
 
 ```
@@ -282,7 +283,7 @@ magnet:?xt=urn:btih:BBBB
 
 | 变更点 | 旧行为 | 新行为 | 兼容性影响 |
 |---|---|---|---|
-| NFO 文件名 | workflow 用 `<CARID> <title>.nfo`，wanted 用 `movie.nfo` | 统一 `movie.nfo` | workflow 用户需重命名旧 NFO；或提供迁移脚本 |
+| NFO 文件名 | workflow 用 `<CARID> <title>.nfo`，wanted 用 `movie.nfo` | 统一 `<CARID> <title>.nfo`（与视频同名） | 历史 `movie.nfo` 用 `cli.normalize_nfo` 改名 |
 | fanart 扩展名 | workflow 用 `.png`，wanted 用 `.jpg` | 统一 `.jpg` | 同上；脚本里 `rename .png → .jpg` |
 | poster 来源 | workflow 从 fanart 裁，wanted 从 JAVLibrary 下 | 统一从 JAVLibrary 下 | workflow 旧库需重新跑 |
 | 删 `split_poster_from_fanart` 调用 | workflow step3 在用 | 不再调用 | 无（功能等价切换） |

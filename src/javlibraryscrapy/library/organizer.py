@@ -7,7 +7,7 @@
 3. 后端：
    a. 从 wanted 目录（``<MOSTWANTED_LIBRARY_ROOT>/<CARID> <title>/``）拿 title / release_date
    b. 把整个 wanted 文件夹复制到 ``<LIBRARY_ROOT>/<YYYY-MM>/<CARID> <title>/``
-      （含 movie.nfo / poster.jpg / fanart.jpg / sample_NNN.jpg）
+      （含 NFO（改名成与视频同名的 ``<CARID> <title>.nfo``）/ poster.jpg / fanart.jpg / sample_NNN.jpg）
    c. 在 ``<ZSPACE_DOWNLOAD_PATH>`` 下找含车牌的下载项（文件或文件夹）
       - 文件：直接 rename 移到目标目录
       - 文件夹：把里面的视频移到目标，然后删掉源文件夹
@@ -49,6 +49,11 @@ from javlibraryscrapy.library.scanner import (
 )
 from javlibraryscrapy.utils.fanart import split_poster_from_fanart
 from javlibraryscrapy.utils.filesave import write_xml
+from javlibraryscrapy.utils.nfo import (
+    find_nfo,
+    nfo_path_for_folder,
+    normalize_nfo_name,
+)
 
 logger = logging.getLogger("library_organizer")
 
@@ -117,17 +122,25 @@ def find_wanted_folder(mw_root: Path, code: str) -> Optional[Path]:
 
 
 def parse_nfo(nfo_path: Path) -> Tuple[str, str]:
-    """读 movie.nfo 拿 title + release_date。失败时返回 ("", "")。
+    """读 NFO 拿 title + release_date。失败时返回 ("", "")。
 
     NFO 是 Kodi / Plex 标准的 XML，根节点是 ``<movie>``，title / premiered 在子节点。
     用简单的正则避免依赖 ElementTree（ElementTree 对未知字段太敏感）。
+
+    参数可以是 NFO 文件（历史调用方式）也可以是**目录**：传目录 / 文件不存在时，
+    统一走 :func:`javlibraryscrapy.utils.nfo.find_nfo` 的优先级（视频同名 →
+    目录同名 → ``movie.nfo`` → ``<CARID>.nfo`` → 唯一 ``*.nfo``）。
     """
-    if not nfo_path.exists():
-        return "", ""
+    path = nfo_path
+    if path.is_dir() or not path.is_file():
+        resolved = find_nfo(path if path.is_dir() else path.parent)
+        if resolved is None:
+            return "", ""
+        path = resolved
     try:
-        text = nfo_path.read_text(encoding="utf-8", errors="replace")
+        text = path.read_text(encoding="utf-8", errors="replace")
     except OSError as e:
-        logger.warning(f"读 NFO 失败 {nfo_path}: {e}")
+        logger.warning(f"读 NFO 失败 {path}: {e}")
         return "", ""
     title = ""
     m = re.search(r"<title>([^<]+)</title>", text)
@@ -1038,7 +1051,8 @@ def _select_best_videos(
 def _copy_wanted_files(src_dir: Path, dst_dir: Path) -> Dict[str, int]:
     """把 wanted 目录里的元数据文件复制到 dst_dir。
 
-    复制：movie.nfo / poster.{jpg,png} / fanart.{jpg,png} / sample_NNN.jpg
+    复制：NFO（统一改成 ``<目录名>.nfo`` = 与视频同名）/ poster.{jpg,png} /
+    fanart.{jpg,png} / sample_NNN.jpg
     不复制：视频文件（视频来自 NAS，不在 wanted 目录里）
 
     返回 ``{copied: N, skipped: M, errors: K}`` 供前端 toast 展示。
@@ -1049,16 +1063,31 @@ def _copy_wanted_files(src_dir: Path, dst_dir: Path) -> Dict[str, int]:
     wanted_patterns: List[str] = []
     wanted_patterns.extend(COVER_NAMES)      # poster / folder / cover
     wanted_patterns.extend(FANART_NAMES)     # fanart
-    wanted_patterns.append("movie.nfo")      # nfo
-    wanted_patterns.append("*.nfo")         # <carid>.nfo 这种兜底
     wanted_patterns.extend(["sample_*.jpg", "sample_*.png"])  # samples
 
-    seen: set[str] = set()  # dedupe（movie.nfo 同时匹配 "movie.nfo" 和 "*.nfo"）
+    # NFO 目标名：与视频同名（= 目录名，整理时视频按 ``<CARID> <title>.<ext>`` 落地）
+    nfo_dst = nfo_path_for_folder(dst_dir)
+    # 只搬 find_nfo() 选中的那一个 NFO：一个目录里可能有多个 NFO（movie.nfo /
+    # <CARID>.nfo / 同名），按 glob 顺序随便挑一个会把「名字用的元数据」和
+    # 「落地的元数据」搞成两份不同的东西。
+    nfo_src = find_nfo(src_dir)
+    if nfo_src is not None:
+        if nfo_dst.exists():
+            out["skipped"] += 1
+        else:
+            try:
+                shutil.copy2(nfo_src, nfo_dst)
+                out["copied"] += 1
+                if nfo_dst.name != nfo_src.name:
+                    logger.info(f"NFO 按视频同名落地：{nfo_src.name} → {nfo_dst.name}")
+            except OSError as e:
+                logger.warning(f"复制 {nfo_src.name} -> {nfo_dst} 失败：{e}")
+                out["errors"] += 1
+
     for pattern in wanted_patterns:
         for src_file in src_dir.glob(pattern):
-            if not src_file.is_file() or src_file.name in seen:
+            if not src_file.is_file():
                 continue
-            seen.add(src_file.name)
             dst_file = dst_dir / src_file.name
             if dst_file.exists():
                 # 已存在（之前整理过）→ 跳过，不覆盖
@@ -1472,15 +1501,18 @@ def ensure_nfo(
     javbus_url: str,
     javbus_proxy: Optional[str] = None,
 ) -> Tuple[bool, Optional[Dict[str, Any]]]:
-    """确保 wanted 目录里有 ``movie.nfo``，没有就实时从 JavBus 抓一份。
+    """确保 wanted 目录里有 NFO，没有就实时从 JavBus 抓一份。
+
+    NFO 名沿用「与视频同名」规则：wanted 阶段还没有视频，所以写成
+    ``<wanted 目录名>.nfo``；整理时视频按同名落地，NFO 不用再改名。
 
     历史 wanted refresh（MovieExporter 迁移 #10 之前）经常漏写 movie.nfo，
     导致后续 organize 时目标目录也缺 NFO（Plex/Kodi 读不到 metadata）。
 
     实测「先抓 NFO → 再 organize」的模式：
-    - 已有 NFO → 立即返回 (True, None) 零开销
+    - 已有 NFO（含历史 movie.nfo）→ 立即返回 (True, None) 零开销
     - 没 NFO → 跑一次 JavBus 详情页（带 timeout），只取 info dict 不下载封面/sample
-    - 写回 wanted 目录 ``movie.nfo``（也顺手补，让后续 refresh 不必重抓）
+    - 写回 wanted 目录 ``<目录名>.nfo``（也顺手补，让后续 refresh 不必重抓）
     - 抓失败 → 返回 (False, error_str)，让上层决定怎么处理
 
     返回 ``(nfo_ok, info_or_error)``：
@@ -1488,11 +1520,11 @@ def ensure_nfo(
     - ``nfo_ok=True`` + ``info_or_error=dict`` → 没 NFO 但刚补上了，dict 是 JavBus info
     - ``nfo_ok=False`` + ``info_or_error=str`` → 抓失败，错误信息
     """
-    nfo_path = wanted_dir / "movie.nfo"
-    if nfo_path.exists():
+    nfo_path = nfo_path_for_folder(wanted_dir)
+    if find_nfo(wanted_dir) is not None:
         return True, None
 
-    logger.info(f"[{code}] wanted 目录缺 movie.nfo，从 JavBus 实时补一份")
+    logger.info(f"[{code}] wanted 目录缺 NFO，从 JavBus 实时补一份")
 
     try:
         from javlibraryscrapy.scraping.javbus import JavbusSpider
@@ -1543,7 +1575,7 @@ def ensure_nfo(
     try:
         wanted_dir.mkdir(parents=True, exist_ok=True)
         write_xml(nfo_path, info)
-        logger.info(f"[{code}] 已补写 movie.nfo 到 {wanted_dir}")
+        logger.info(f"[{code}] 已补写 NFO 到 {wanted_dir}（{nfo_path.name}）")
     except OSError as e:
         return False, f"写 NFO 失败：{e}"
 
@@ -1638,10 +1670,10 @@ def organize_movie(
         }
 
     # 2) 读 NFO 拿 title + release_date。
-    # 如果 wanted 目录里没有 movie.nfo（历史 wanted refresh 漏写），
-    # 实时从 JavBus 抓一份补上 —— 否则目标目录会缺 NFO，Plex/Kodi 读不到 metadata。
-    nfo_path = wanted_dir / "movie.nfo"
-    title, release_date = parse_nfo(nfo_path)
+    # 如果 wanted 目录里没有 NFO（历史 wanted refresh 漏写），
+    # 实时从 JavBus 抓一份补上 —— 否则目标目录会缺 NFO，Plex/Kodi/极影视读不到 metadata。
+    # parse_nfo 传目录：内部按「视频同名 → 目录同名 → movie.nfo → <CARID>.nfo」查找。
+    title, release_date = parse_nfo(wanted_dir)
     if not title:
         # 兜底：先尝试用目录名当 title，尝试 ensure_nfo 抓 JavBus
         dir_name = wanted_dir.name
@@ -1653,7 +1685,7 @@ def organize_movie(
             )
             if ok and isinstance(payload, dict):
                 # 抓到了 → 重读 NFO
-                title, release_date = parse_nfo(nfo_path)
+                title, release_date = parse_nfo(wanted_dir)
             elif not ok:
                 # 抓失败 → 用目录名兜底，但 result 里写 warning 让前端知道
                 # 后续调用方把这个 warning 透传给前端 toast
@@ -1668,7 +1700,7 @@ def organize_movie(
         return {
             "ok": False,
             "code": code_norm,
-            "error": f"无法确定 {code_norm} 的标题（缺 movie.nfo 且 JavBus 也抓不到）",
+            "error": f"无法确定 {code_norm} 的标题（缺 NFO 且 JavBus 也抓不到）",
             "verified_partials": verified_partials,
             "dry_run": dry_run,
         }
@@ -1714,15 +1746,18 @@ def organize_movie(
         # 多车牌分组的结果（找不到下载项时保持空，供返回体使用）
         other_codes: List[str] = []
         other_videos: List[Path] = []
-        # 列出 wanted 元数据文件将复制哪些（用 set 去重：movie.nfo 同时匹配
-        # "movie.nfo" 和 "*.nfo" 两个 pattern，必须 dedupe 避免 plan 里出现两次）
+        # 列出 wanted 元数据文件将复制哪些（用 set 去重：多个 pattern 会重复命中
+        # 同一个 nfo，必须 dedupe 避免 plan 里出现两次）
         planned_files: set[str] = set()
         wanted_patterns: List[str] = []
         wanted_patterns.extend(COVER_NAMES)
         wanted_patterns.extend(FANART_NAMES)
-        wanted_patterns.append("movie.nfo")
-        wanted_patterns.append("*.nfo")
         wanted_patterns.extend(["sample_*.jpg", "sample_*.png"])
+        nfo_dst = nfo_path_for_folder(dest_dir)
+        # NFO 单独列：只搬 find_nfo() 选中的那一个（与执行路径一致）
+        nfo_src = find_nfo(wanted_dir)
+        if nfo_src is not None:
+            _add_plan(f"[copy] {nfo_src.name} -> {nfo_dst}")
         for pattern in wanted_patterns:
             for src_file in wanted_dir.glob(pattern):
                 if src_file.is_file() and src_file.name not in planned_files:
@@ -2023,6 +2058,10 @@ def organize_movie(
         f"[{code_norm}] 视频移动：{len(move_stats['moved'])} 个移动，"
         f"{len(move_stats['skipped'])} 个跳过，{len(move_stats['errors'])} 个失败"
     )
+
+    # NFO 名对齐视频名：wanted 目录里可能还是历史 ``movie.nfo``，视频落地名也可能
+    # 跟目录名不同（多车牌 / 改名场景）。统一成 ``<视频名>.nfo``，极影视才会认。
+    normalize_nfo_name(dest_dir)
 
     if move_stats["errors"]:
         # 搬移失败绝不当成功：库里可能没有视频（源文件已保留），返回可重试失败，

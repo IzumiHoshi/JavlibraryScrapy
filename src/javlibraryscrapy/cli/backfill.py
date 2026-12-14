@@ -1,4 +1,4 @@
-"""补齐本地库缺失的元数据文件（movie.nfo / poster.jpg / fanart.jpg / sample_NNN.jpg）。
+"""补齐本地库缺失的元数据文件（NFO（与视频同名）/ poster.jpg / fanart.jpg / sample_NNN.jpg）。
 
 扫描 ``--library-root`` 下所有「含视频文件」的目录，对每个缺失目标文件的目录
 调 :func:`javlibraryscrapy.library.backfill.backfill_library`。

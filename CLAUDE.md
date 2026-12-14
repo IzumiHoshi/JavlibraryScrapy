@@ -22,7 +22,7 @@ uv run python -m javlibraryscrapy.scraping.javbus
 # JAVLibrary：爬取 "Most Wanted" 列表，输出 JSON/CSV
 uv run python -m javlibraryscrapy.scraping.javlibrary
 
-# 最想要列表 → 本地库（每部一个文件夹，含 movie.nfo / poster.jpg / fanart.jpg）
+# 最想要列表 → 本地库（每部一个文件夹，含 <CARID> <title>.nfo / poster.jpg / fanart.jpg）
 uv run python -m javlibraryscrapy.cli.export_mostwanted
 # 等价于：uv run python -m javlibraryscrapy.cli.export_mostwanted --source output/javlibrary_movies.json --library-root "$MOSTWANTED_LIBRARY_ROOT"
 uv run python -m javlibraryscrapy.cli.export_mostwanted --library-root "Z:\\JAV\\MostWanted" --overwrite  # 强制覆盖已存在
@@ -58,6 +58,10 @@ pwsh scripts/Start-DockerGallery.ps1 -Action Down       # 停掉容器（数据�
 uv run python -m javlibraryscrapy.library.scanner --root "Z:\\JAV" --index output/library_index.json
 # 把本地库的 "<carid> <title>-poster.jpg" 之类命名复制成 scanner 识别的标准名（PowerShell）：
 pwsh scripts/Sync-LibraryCoverNames.ps1 [-LibraryRoot "Z:\\JAV"] [-DryRun | -Force]
+# 把历史 movie.nfo 改名成「与视频同名」的 <CARID> <title>.nfo（极影视/Kodi/Plex 都认）：
+uv run python -m javlibraryscrapy.cli.normalize_nfo --library-root "Z:\\Private\\JAV"          # dry-run
+uv run python -m javlibraryscrapy.cli.normalize_nfo --library-root "Z:\\Private\\JAV" --apply  # 真改名
+uv run python -m javlibraryscrapy.cli.normalize_nfo --library-root "Z:\\Private\\JAV" --apply --prune-legacy  # 改名 + 删掉「内容完全相同」的 movie.nfo 残留（内容不同的保留）
 
 # 端到端工作流：移动大视频 → 去除 "@" 前缀 → 抓取
 uv run python -m javlibraryscrapy.cli.workflow <download_path> <intermediate_path> <output_path> [--min-size 500] [--preview]
@@ -119,7 +123,7 @@ uv run python tests/integration/test_gallery_server_library.py # 离线跑画廊
 ```
 <output_root>/<CARID> <title>/
 ├── <CARID> <title>.<ext>        # 视频（move_video=True 时）
-├── movie.nfo                    # 统一名（Kodi/Plex 兼容）
+├── <CARID> <title>.nfo          # 与视频同名（Kodi/Plex/极影视通用）
 ├── poster.jpg                   # JAVLibrary 缩略图
 ├── fanart.jpg                   # JAVBus 原图（统一扩展名）
 └── sample_NNN.jpg               # JAVBus sample waterfall
@@ -138,12 +142,12 @@ uv run python tests/integration/test_gallery_server_library.py # 离线跑画廊
 
 ⚠️ **注意**：`MovieExporter` 内部存 `download_samples` 开关到 `self._download_samples_enabled`，避免遮蔽父类的 `download_samples()` 方法。
 
-**旧库迁移**：见 `scripts/migrate_to_unified_naming.py` —— 把 `cover.jpg` → `fanart.jpg`、`fanart.png` → `fanart.jpg`、`poster.png` → `poster.jpg`、`<CARID> <title>.nfo` → `movie.nfo`。默认 dry-run，加 `--yes` 真正执行。
+**旧库迁移**：见 `scripts/migrate_to_unified_naming.py` —— 把 `cover.jpg` → `fanart.jpg`、`fanart.png` → `fanart.jpg`、`poster.png` → `poster.jpg`。NFO 不在这个脚本里（规则已改成「与视频同名」），用 `uv run python -m javlibraryscrapy.cli.normalize_nfo --library-root <库根>` 把历史 `movie.nfo` 改名成 `<CARID> <title>.nfo`（默认 dry-run，加 `--apply` 执行）。两个脚本默认都 dry-run。
 
 设计文档：`docs/workflow-design.md`。
 
 - **`src/javlibraryscrapy/scraping/javlibrary.py`** — `JAVLibrarySpider`：爬取 JAVLibrary `vl_mostwanted.php`（或可配置的基础 URL），自动检测总页数，页间休眠 3 秒，导出 `movies.json` + `movies.csv`。输出位置优先级：`.env` 的 `MOSTWANTED_INDEX`（直接控制 JSON 文件路径）> `MOSTWANTED_LIBRARY_ROOT`（库根目录）> 项目内 `output/`。使用 `stealth_mode=True` 和 90 秒超时以通过 Cloudflare 验证。
-- **`src/javlibraryscrapy/cli/export_mostwanted.py`** — 把 JAVLibrary `movies.json` 导出到本地库。对每部影片建 `<root>/<CARID> <title>/`，写 `movie.nfo`（用 `JavbusSpider.parse()` 拉 JAVBus 详情页元数据填 NFO）+ `poster.jpg`（JAVLibrary 缩略图）+ `fanart.jpg`（JAVBus 横版原图）。复用 `JavbusSpider` 处理 JAVBus 部分，仅覆写 `process_movie` 把 `fanart.png → fanart.jpg`、NFO 改名为 `movie.nfo`、不做 `split_poster_from_fanart`。默认跳过已存在文件夹；排除列表与 `find_car_bus` 一致（`HEYZO/PONDO/CARIB/OKYOHOT`，这些在 JAVBus 上没页面）。`--source` 默认优先级：`MOSTWANTED_INDEX` > `MOSTWANTED_LIBRARY_ROOT/javlibrary_movies.json` > `output/javlibrary_movies.json`；`--library-root` 仍只从 `MOSTWANTED_LIBRARY_ROOT` 读。
+- **`src/javlibraryscrapy/cli/export_mostwanted.py`** — 把 JAVLibrary `movies.json` 导出到本地库。对每部影片建 `<root>/<CARID> <title>/`，写 `<CARID> <title>.nfo`（用 `JavbusSpider.parse()` 拉 JAVBus 详情页元数据填 NFO，文件名与视频同名）+ `poster.jpg`（JAVLibrary 缩略图）+ `fanart.jpg`（JAVBus 横版原图）。复用 `JavbusSpider` 处理 JAVBus 部分，仅覆写 `process_movie` 把 `fanart.png → fanart.jpg`、不做 `split_poster_from_fanart`。默认跳过已存在文件夹；排除列表与 `find_car_bus` 一致（`HEYZO/PONDO/CARIB/OKYOHOT`，这些在 JAVBus 上没页面）。`--source` 默认优先级：`MOSTWANTED_INDEX` > `MOSTWANTED_LIBRARY_ROOT/javlibrary_movies.json` > `output/javlibrary_movies.json`；`--library-root` 仍只从 `MOSTWANTED_LIBRARY_ROOT` 读。
 
 两个爬虫都使用 `scrapling.fetchers.AsyncDynamicSession` 进行 JS 渲染。
 
@@ -151,6 +155,7 @@ uv run python tests/integration/test_gallery_server_library.py # 离线跑画廊
 
 - **`car.py`** — `find_car_bus(file, list_suren_car)` 从大写后的文件名中提取 JAVBus 车牌号。三个正则分支按优先级顺序：`T28-###`、`##ID-###`（如 `20ID-020`）、标准 `[A-Z]+-###`。从长后缀中去除前导零（`AVOP00127` → `AVOP-127`）。`find_car_bus` 内部硬编码的排除列表：`HEYZO`、`PONDO`、`CARIB`、`OKYOHOT`（这些在 JAVBus 上不存在页面）。`javbuscar(root_dir)` 包装器遍历目录，对每个视频调用 `find_car_bus(file, ["LUXU", "MIUM"])`（`LUXU`/`MIUM` 由调用方传入，不由 `find_car_bus` 自身强制），返回 `[(car_id, file_path), ...]`。
 - **`filesave.py`** — `write_xml(nfo_path, info)` 生成 Kodi/Plex NFO，硬编码 `mpaa=NC-17`、`countrycode=JP`、`country=日本`；按空格分割类别/演员；转义 XML。`rename()` 是 `Path.rename` 的安全包装，目标存在时 no-op。
+- **`nfo.py`** — NFO 命名/查找的单一来源。规则：NFO **与视频同名**（`<视频名>.nfo`），这是极影视/Kodi/Plex 的公共超集；不再生成 `movie.nfo`。提供 `pick_video()`（按体积取主视频）、`nfo_path_for_video()` / `nfo_path_for_folder()`（无视频时用目录名，供 wanted 阶段用）、`find_nfo()`（读时优先级：视频同名 → 目录同名 → `movie.nfo` → `<CARID>.nfo` → 唯一 `*.nfo`，向后兼容老库）、`normalize_nfo_name()`（把历史 `movie.nfo` 改名成同名，冲突不覆盖）。`VIDEO_EXTENSIONS` 也定义在这里，`library.scanner` re-export。
 - **`fanart.py`** — `split_poster_from_fanart(fanart, poster)` 从 fanart 的**右边缘**裁剪出 5:7 比例（这就是 JAVBus 海报叠在 fanart 上的布局）。注意：`process_all_fanarts()` 是死代码 —— `poster_path` 赋值在循环体的错误作用域内。
 
 ### `src/javlibraryscrapy/cli/`
@@ -212,7 +217,7 @@ uv run python tests/integration/test_gallery_server_library.py # 离线跑画廊
   `uv run python -m javlibraryscrapy.library.partials --root "Z:\\Private\\UnScraper" [--code ABC-123] [--min-size 1] [--json out.json]`
   需要 `ffprobe`/`ffmpeg` 在 PATH（可用 `FFMPEG_BIN`/`FFPROBE_BIN` 覆盖）；找不到工具时一律判「不可校验」，绝不瞎猜。
 - `src/javlibraryscrapy/library/organizer.py` 的接入：`organize_movie(..., accept_complete_partials=True)`（对应 `.env` 的 `ORGANIZE_ACCEPT_COMPLETE_PARTIALS`）时，带 `.part` 后缀但校验通过的文件会被当正片搬走（目标名去掉标记、用真实扩展名 `.mp4`），并通过返回值的 `verified_partials` 暴露；校验不通过仍按未下完处理（源目录保留）。此外 `_safe_exists()` 兜住 SMB 上「刚删/刚搬走的路径 stat 抛 WinError 59」的问题。
-- `scripts/Sync-LibraryCoverNames.ps1` — 一次性工具：把本地库里 `<carid> <title>-poster.jpg` / `...-fanart.jpg` / `<carid> <title>.nfo` 这类本机实际命名，复制一份成 `library_scanner` 识别的标准名（`poster.jpg` / `fanart.jpg` / `movie.nfo`）。原文件不动；`-DryRun` 只打印计划，`-Force` 覆盖已存在的标准名文件。一次 `Get-ChildItem` 拿齐文件夹内容再做批量决策，避免大量 PSObject 实例化。
+- `scripts/Sync-LibraryCoverNames.ps1` — 一次性工具：把本地库里 `<carid> <title>-poster.jpg` / `...-fanart.jpg` / `<carid> <title>.nfo` 这类本机实际命名，复制一份成 `library_scanner` 识别的标准名（`poster.jpg` / `fanart.jpg` / `<视频名>.nfo`（与视频同名））。原文件不动；`-DryRun` 只打印计划，`-Force` 覆盖已存在的标准名文件。一次 `Get-ChildItem` 拿齐文件夹内容再做批量决策，避免大量 PSObject 实例化。
 
 ## 仓库布局（精选）
 
@@ -259,7 +264,7 @@ JAVLibrary 在 `main()` 中直接读取 `JAVLIBRARY_URL` / `PROXY_JAVLIBRARY_ENA
 - **封面 403 修复**：封面图片下载必须设置 `Referer: <JAVBUS_URL><car_id>` —— JAVBus 图片 CDN 不带该头会拒绝请求。
 - **磁链优先级**：`HD + 字幕` > `HD` > `标准`。命中最高优先级时短路循环。
 - **文件名编码**：所有 I/O 使用 UTF-8；车牌正则期望大写文件名。
-- **输出布局**（每个视频）：`<CARID> <title>/` 包含 `<prefix>.<ext>`（视频）、`<prefix>.nfo`、`fanart.png`、`poster.png`。根目录的 `JavbusSpider.process_movie()` 把封面放到 `fanart.png`；`cli/workflow.py` 的子类同样如此。
+- **输出布局**（每个视频）：`<CARID> <title>/` 包含 `<prefix>.<ext>`（视频）、`<prefix>.nfo`（与视频同名，极影视只认同名 NFO）、`fanart.png`、`poster.png`。根目录的 `JavbusSpider.process_movie()` 把封面放到 `fanart.png`；`cli/workflow.py` 的子类同样如此。
 - **测试**：`tests/unit/` 与 `tests/integration/` 下是可 pytest 跑的离线测试；`tests/unit/{debug_scraper,verify_*,check_iptd}.py` 是依赖网络/夹具的手动调试脚本。手动调试脚本生成的 HTML 夹具放到 `temp/`。
 
 ## 范围外 / 已废弃

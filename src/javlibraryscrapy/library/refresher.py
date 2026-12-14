@@ -24,6 +24,7 @@ from javlibraryscrapy.library.scanner import COVER_NAMES, FANART_NAMES, VIDEO_EX
 from javlibraryscrapy.scraping.javbus import JavbusSpider
 from javlibraryscrapy.utils.fanart import split_poster_from_fanart
 from javlibraryscrapy.utils.filesave import rename, write_xml
+from javlibraryscrapy.utils.nfo import nfo_path_for_folder
 
 logger = logging.getLogger("library_refresher")
 
@@ -42,7 +43,7 @@ async def refresh_library_movie(
 
     策略：
     - 临时把 ``JavbusSpider.root_dir`` 指向影片目录，让 ``download_cover`` 直接写入
-    - 解析完成后用现有的 ``filename_prefix = "<carid> <title>"`` 命名 NFO（与原文件一致）
+    - 解析完成后按「与视频同名」命名 NFO（``<视频名>.nfo``，见 ``utils.nfo``）
     - 封面下载后重命名为 ``fanart.png``，再裁剪出 ``poster.png``
     - 同时清理旧的 ``{carid}.png`` 与同名 .jpg 文件，避免残留
 
@@ -111,11 +112,10 @@ async def refresh_library_movie(
         if not info.get("title") or not info.get("carid"):
             return _fail("JAVBus 页面缺少标题或车牌", log_callback)
 
-        filename_prefix = f"{info['carid']} {info['title'].strip()}"
         emit(logging.INFO, f"标题：{info['title']}")
 
-        # 写 NFO（覆盖）
-        nfo_filename = folder / f"{filename_prefix}.nfo"
+        # 写 NFO（覆盖）；文件名跟视频同名（极影视/Kodi/Plex 都认这个名字）
+        nfo_filename = nfo_path_for_folder(folder)
         write_xml(nfo_filename, info)
         emit(logging.INFO, f"已写入 NFO：{nfo_filename.name}")
 

@@ -17,6 +17,7 @@ import requests
 from javlibraryscrapy.utils.car import javbuscar
 from javlibraryscrapy.utils.fanart import split_poster_from_fanart
 from javlibraryscrapy.utils.filesave import write_xml, strip_text, split_text, rename
+from javlibraryscrapy.utils.nfo import nfo_path_for_folder
 
 load_dotenv()
 
@@ -525,8 +526,8 @@ class JavbusSpider:
                 new_video_path = save_dir / new_video_name
                 rename(video_path, new_video_path)
 
-            # 生成 NFO 文件
-            nfo_filename = save_dir / f"{filename_prefix}.nfo"
+            # 生成 NFO 文件（与视频同名，如 ``ABF-340 标题.nfo``）
+            nfo_filename = nfo_path_for_folder(save_dir)
             write_xml(nfo_filename, info)
 
             # 处理封面图片

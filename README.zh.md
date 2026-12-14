@@ -75,7 +75,7 @@ flowchart TB
         JSON["javlibrary_movies.json"]
         MAG["magnets.json"]
         IDX["library_index.json"]
-        NFO["&lt;CARID&gt; &lt;title&gt;/<br/>movie.nfo + covers"]
+        NFO["&lt;CARID&gt; &lt;title&gt;/<br/>&lt;CARID&gt; &lt;title&gt;.nfo + covers"]
     end
 
     subgraph SVR["⚙️ FastAPI"]
@@ -379,11 +379,11 @@ uv run python -m javlibraryscrapy.cli.export_mostwanted --skip-javbus
 
 每部影片建 `<root>/<CARID> <title>/`，内含：
 
-- `movie.nfo` —— 从 JAVBus 详情页抓到的完整元数据
+- `<CARID> <title>.nfo` —— 从 JAVBus 详情页抓到的完整元数据（与视频同名，极影视/Kodi/Plex 都认）
 - `poster.jpg` —— JAVLibrary 列表的竖版缩略图
 - `fanart.jpg` —— JAVBus 详情页的横版原图
 
-复用 `JavbusSpider` 处理 JAVBus 部分，只覆写 `process_movie` 把 `fanart.png → fanart.jpg`、NFO 改名 `movie.nfo`、不做 poster/fanart 拆分。**排除列表**：`HEYZO / PONDO / CARIB / OKYOHOT`（这些在 JAVBus 上没页面）。
+复用 `JavbusSpider` 处理 JAVBus 部分，只覆写 `process_movie` 把 `fanart.png → fanart.jpg`、NFO 与视频同名（`<CARID> <title>.nfo`）、不做 poster/fanart 拆分。**排除列表**：`HEYZO / PONDO / CARIB / OKYOHOT`（这些在 JAVBus 上没页面）。
 
 ### 6. 视频处理工具
 

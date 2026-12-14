@@ -40,7 +40,7 @@ flowchart TB
         JSON["javlibrary_movies.json<br/>+ movies.csv"]
         MAG["magnets.json<br/>magnets_links.txt"]
         IDX["library_index.json"]
-        NFO["&lt;CARID&gt; &lt;title&gt;/<br/>movie.nfo + poster.jpg<br/>+ fanart.jpg + samples"]
+        NFO["&lt;CARID&gt; &lt;title&gt;/<br/>&lt;CARID&gt; &lt;title&gt;.nfo + poster.jpg<br/>+ fanart.jpg + samples"]
     end
 
     subgraph Server["⚙️ FastAPI 服务 (src/javlibraryscrapy/server/)"]
@@ -114,7 +114,7 @@ flowchart TB
 │  javlibrary_movies.{json,csv}         │  │
 │  magnets.json + magnets_links.txt     │  │
 │  library_index.json  ──◀ scanner ◀── ┘  │
-│  <CARID> <title>/  movie.nfo + covers  │
+│  <CARID> <title>/  <同名>.nfo + covers  │
 └────────────┬──────────────────────────┘
              │
 ┌─── FastAPI ─▼──────────────────────────┐

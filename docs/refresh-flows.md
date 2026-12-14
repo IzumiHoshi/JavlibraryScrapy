@@ -363,7 +363,7 @@ JavbusSpider.parse() 返回 info
 │   3. parse() → release_date/actors/...      │
 │   4. download_cover() → fanart.jpg           │
 │   5. split_poster_from_fanart → poster.jpg   │
-│   6. write_xml() → movie.nfo                 │
+│   6. write_xml() → <视频名>.nfo（同名）      │
 │   7. rename 视频文件到 <CARID> <title>.<ext>│
 │   8. 完成 → on_complete 回调：               │
 │        GalleryState._refresh_index_after_rescan│
@@ -392,7 +392,7 @@ JavbusSpider.parse() 返回 info
 ### 输出文件
 
 - 原地修改本地库目录：
-  - 新建/覆写 `movie.nfo`（JAVBus 元数据）
+  - 新建/覆写 `<视频名>.nfo`（JAVBus 元数据，与视频同名；极影视只认同名 NFO）
   - 新建/覆写 `fanart.jpg` + `poster.png`（poster 从 fanart 右侧裁剪）
   - 重命名视频文件为 `<CARID> <title>.<ext>`
 - 增量更新 `output/library_index.json`（不重扫全库，只更新该部）

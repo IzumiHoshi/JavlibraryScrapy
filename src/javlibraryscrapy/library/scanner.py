@@ -40,6 +40,10 @@ from javlibraryscrapy._paths import REPO_ROOT as ROOT  # noqa: E402
 
 # 复用现有的车牌提取（注意：find_car_bus 返回的是单个车牌字符串，不是 list）
 from javlibraryscrapy.utils.car import find_car_bus  # noqa: E402
+from javlibraryscrapy.utils.nfo import (  # noqa: E402
+    VIDEO_EXTENSIONS,
+    find_nfo,
+)
 
 logger = logging.getLogger("library_scanner")
 
@@ -52,11 +56,7 @@ logger = logging.getLogger("library_scanner")
 #       GalleryState 启动时自动触发首次全量重扫。
 INDEX_SCHEMA_VERSION = 2
 
-# 视频文件白名单（Q13 决策）
-VIDEO_EXTENSIONS = frozenset({
-    ".mp4", ".mkv", ".avi", ".wmv", ".ts", ".iso", ".m2ts", ".flv",
-})
-
+# 视频文件白名单（定义在 utils.nfo，这里 re-export 保持既有导入路径可用）
 # Kodi / Plex 约定的海报/封面文件名
 COVER_NAMES = frozenset({
     "poster.jpg", "poster.png", "poster.jpeg",
@@ -187,14 +187,8 @@ def scan_movie_folder(folder: Path) -> Optional[MovieEntry]:
 
     entry = MovieEntry(carid=carid, folder=str(folder))
 
-    # NFO
-    nfo_path = folder / "movie.nfo"
-    nfo_alt = folder / f"{carid}.nfo"
-    chosen_nfo: Optional[Path] = None
-    if nfo_path.exists():
-        chosen_nfo = nfo_path
-    elif nfo_alt.exists():
-        chosen_nfo = nfo_alt
+    # NFO：优先「与视频同名」，兼容历史的 movie.nfo / <CARID>.nfo
+    chosen_nfo: Optional[Path] = find_nfo(folder, carid)
 
     if chosen_nfo:
         entry.has_nfo = True
@@ -298,14 +292,18 @@ def scan_library(
             has_video_here = any(
                 f.lower().endswith(tuple(VIDEO_EXTENSIONS)) for f in filenames
             )
-            has_nfo = "movie.nfo" in filenames
+            has_nfo = any(f.lower().endswith(".nfo") for f in filenames)
             has_cover = any(
                 f in {"cover.jpg", "cover.png", "poster.jpg", "poster.png"}
                 for f in filenames
             )
             has_samples = any(f.startswith("sample_") for f in filenames)
 
-            if has_video_here or (has_nfo and has_cover) or (has_cover and has_samples):
+            # 没视频的目录只有「目录名能解析出车牌 + 有封面」才算影片目录
+            # （organize 完还没搬视频的中间态）。否则像「一个有 cover 和随手放的
+            # nfo 的父目录」会被当成影片，把下面真正的影片目录整片跳过。
+            looks_like_movie_meta = has_cover and _parse_carid(Path(dirpath).name) is not None
+            if has_video_here or (looks_like_movie_meta and (has_nfo or has_samples)):
                 movie_dirs.append(Path(dirpath))
                 # 不再深入该目录
                 dirnames[:] = []

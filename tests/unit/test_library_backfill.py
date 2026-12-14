@@ -362,43 +362,66 @@ class TestMovieExporterOverwriteNfo:
             assert exporter.overwrite_nfo is True
 
     def test_overwrite_nfo_false_protects_existing(self):
-        """``overwrite_nfo=False`` + NFO 已存在 → 跳过 write_xml（不抛错）。"""
+        """真实走 ``MovieExporter.process_movie``：``overwrite_nfo=False`` 时不覆写同名 NFO。"""
         with tempfile.TemporaryDirectory() as tmp:
             tmp_p = Path(tmp)
             target = tmp_p / "ABF-340 title"
             target.mkdir()
-            # NFO 已存在
-            (target / "movie.nfo").write_text(
-                "<movie><title>existing</title></movie>", encoding="utf-8"
-            )
+            (target / "video.mkv").write_bytes(b"\x00" * 1024)
+            existing = target / "video.nfo"
+            existing_text = "<movie><title>existing</title></movie>"
+            existing.write_text(existing_text, encoding="utf-8")
 
             exporter = MovieExporter(
                 output_root=tmp_p,
+                move_video=False,
+                download_samples=False,
+                collect_magnets=False,
                 overwrite_nfo=False,
             )
-
-            # 直接调 _mocked_process_movie-like 路径：跳过 JAVBus 抓取，模拟 info dict
-            async def fake_process(info):
-                carid = info["carid"]
-                title = info["title"]
-                save_dir = tmp_p / f"{carid} {title}"
-                save_dir.mkdir(parents=True, exist_ok=True)
-                # 仅当 overwrite_nfo=True 或 NFO 不存在时才写
-                nfo_path = save_dir / "movie.nfo"
-                if exporter.overwrite_nfo or not nfo_path.exists():
-                    nfo_path.write_text(
-                        "<movie><title>overwritten</title></movie>", encoding="utf-8"
-                    )
-
-            # NFO 应仍保留原始内容（不被覆写）
-            import asyncio
-            asyncio.run(fake_process({
+            info = {
                 "carid": "ABF-340",
                 "title": "title",
-            }))
-            content = (target / "movie.nfo").read_text(encoding="utf-8")
-            assert "existing" in content
-            assert "overwritten" not in content
+                "path": "",
+                "cover": "",
+                "samples": [],
+                "magnet": "",
+            }
+            _run(exporter.process_movie(dict(info)))
+
+            # 内容必须逐字保留（不是"包含 existing"就行）
+            assert existing.read_text(encoding="utf-8") == existing_text
+
+    def test_overwrite_nfo_true_rewrites(self):
+        """``overwrite_nfo=True`` 时同名 NFO 会被新抓的元数据覆盖。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            target = tmp_p / "ABF-340 title"
+            target.mkdir()
+            (target / "video.mkv").write_bytes(b"\x00" * 1024)
+            existing = target / "video.nfo"
+            existing.write_text("<movie><title>existing</title></movie>", encoding="utf-8")
+
+            exporter = MovieExporter(
+                output_root=tmp_p,
+                move_video=False,
+                download_samples=False,
+                collect_magnets=False,
+                overwrite_nfo=True,
+            )
+            info = {
+                "carid": "ABF-340",
+                "title": "title",
+                "path": "",
+                "cover": "",
+                "samples": [],
+                "magnet": "",
+            }
+            _run(exporter.process_movie(dict(info)))
+
+            text = existing.read_text(encoding="utf-8")
+            assert "<title>title</title>" in text
+            assert "existing" not in text
 
 
 # --------------------------------------------------------------------------- #
