@@ -19,7 +19,7 @@ _SRC = Path(__file__).resolve().parents[2] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from javlibraryscrapy.library.scanner import scan_movie_folder  # noqa: E402
+from javlibraryscrapy.library.scanner import scan_library, scan_movie_folder  # noqa: E402
 from javlibraryscrapy.utils.nfo import (  # noqa: E402
     find_nfo,
     nfo_path_for_folder,
@@ -111,11 +111,12 @@ class TestNormalize:
     def test_does_not_overwrite_existing_target(self, tmp_path):
         folder = _make_folder(tmp_path)
         target = folder / "ABF-340 標題.nfo"
-        target.write_text(NFO.format("new"), encoding="utf-8")
+        original = NFO.format("new")
+        target.write_text(original, encoding="utf-8")
         (folder / "movie.nfo").write_text(NFO.format("old"), encoding="utf-8")
         normalize_nfo_name(folder)
-        # 目标保留原内容，旧文件不删（交人工判断）
-        assert "new" in target.read_text(encoding="utf-8")
+        # 目标内容必须逐字保留，旧文件不删（交人工判断）
+        assert target.read_text(encoding="utf-8") == original
         assert (folder / "movie.nfo").is_file()
 
     def test_no_nfo(self, tmp_path):
@@ -141,6 +142,21 @@ class TestScannerIntegration:
         assert entry is not None
         assert entry.has_nfo is True
         assert entry.title == "历史"
+
+    def test_scanner_keeps_descending_when_parent_is_not_a_movie(self, tmp_path):
+        """父目录有 cover + 随手放的 nfo 但目录名没有车牌 → 不该把子目录整片跳过。"""
+        parent = tmp_path / "Family"
+        parent.mkdir()
+        (parent / "poster.jpg").write_bytes(b"fake")
+        (parent / "notes.nfo").write_text(NFO.format("parent"), encoding="utf-8")
+        child = parent / "ABF-340 标题"
+        child.mkdir()
+        (child / "ABF-340 标题.mkv").write_bytes(b"\x00" * 16)
+        (child / "ABF-340 标题.nfo").write_text(NFO.format("child"), encoding="utf-8")
+
+        movies, stats = scan_library(tmp_path)
+        assert "ABF-340" in movies
+        assert movies["ABF-340"].title == "child"
 
 
 class TestNormalizeCli:
@@ -169,14 +185,15 @@ class TestNormalizeCli:
         assert (folder / "ABF-340 標題.nfo").is_file()
         assert not (folder / "movie.nfo").exists()
 
-    def test_prune_legacy_removes_duplicates(self, tmp_path):
+    def test_prune_legacy_removes_identical_duplicates(self, tmp_path):
         from javlibraryscrapy.cli.normalize_nfo import Stats, normalize_folder
 
         folder = _make_folder(tmp_path)
         target = folder / "ABF-340 標題.nfo"
-        target.write_text(NFO.format("same"), encoding="utf-8")
-        (folder / "movie.nfo").write_text(NFO.format("legacy"), encoding="utf-8")
-        (folder / "ABF-340.nfo").write_text(NFO.format("carid"), encoding="utf-8")
+        content = NFO.format("same")
+        target.write_text(content, encoding="utf-8")
+        (folder / "movie.nfo").write_text(content, encoding="utf-8")
+        (folder / "ABF-340.nfo").write_text(content, encoding="utf-8")
 
         stats = Stats()
         normalize_folder(folder, apply=True, stats=stats, prune_legacy=True)
@@ -186,12 +203,58 @@ class TestNormalizeCli:
         assert not (folder / "movie.nfo").exists()
         assert not (folder / "ABF-340.nfo").exists()
 
+    def test_prune_keeps_distinct_metadata(self, tmp_path):
+        """内容不同的 NFO 一律保留（删了不可恢复）。"""
+        from javlibraryscrapy.cli.normalize_nfo import Stats, normalize_folder
+
+        folder = _make_folder(tmp_path)
+        target = folder / "ABF-340 標題.nfo"
+        target.write_text(NFO.format("new"), encoding="utf-8")
+        legacy = folder / "movie.nfo"
+        legacy.write_text(NFO.format("old-but-different"), encoding="utf-8")
+
+        stats = Stats()
+        normalize_folder(folder, apply=True, stats=stats, prune_legacy=True)
+        assert stats.pruned == 0
+        assert len(stats.kept) == 1
+        assert legacy.is_file()
+        assert legacy.read_text(encoding="utf-8") == NFO.format("old-but-different")
+
+    def test_conflict_folders_are_not_pruned(self, tmp_path, monkeypatch):
+        """同名目标已存在（冲突）时一律不清理，留给人工判断。"""
+        from javlibraryscrapy.cli import normalize_nfo as mod
+
+        folder = _make_folder(tmp_path)
+        content = NFO.format("same")
+        bogus_target = folder / "其它名字.nfo"
+        bogus_target.write_text(content, encoding="utf-8")
+        (folder / "movie.nfo").write_text(content, encoding="utf-8")
+        # 模拟「目标名与 find_nfo 选中的来源不同」的冲突场景
+        monkeypatch.setattr(mod, "nfo_path_for_folder", lambda f: bogus_target)
+
+        stats = mod.Stats()
+        mod.normalize_folder(folder, apply=True, stats=stats, prune_legacy=True)
+        assert len(stats.conflicts) == 1
+        assert stats.pruned == 0
+        assert (folder / "movie.nfo").is_file()
+
+    def test_dry_run_does_not_double_count_renamed_source(self, tmp_path):
+        """dry-run 下「待改名」的源文件不该同时算成「待删除」。"""
+        from javlibraryscrapy.cli.normalize_nfo import Stats, normalize_folder
+
+        folder = _make_folder(tmp_path)
+        (folder / "movie.nfo").write_text(NFO.format("legacy"), encoding="utf-8")
+        stats = Stats()
+        normalize_folder(folder, apply=False, stats=stats, prune_legacy=True)
+        assert stats.renamed == 1
+        assert stats.pruned == 0
+
     def test_prune_legacy_keeps_files_without_flag(self, tmp_path):
         from javlibraryscrapy.cli.normalize_nfo import Stats, normalize_folder
 
         folder = _make_folder(tmp_path)
         (folder / "ABF-340 標題.nfo").write_text(NFO.format("same"), encoding="utf-8")
-        (folder / "movie.nfo").write_text(NFO.format("legacy"), encoding="utf-8")
+        (folder / "movie.nfo").write_text(NFO.format("same"), encoding="utf-8")
 
         stats = Stats()
         normalize_folder(folder, apply=True, stats=stats)

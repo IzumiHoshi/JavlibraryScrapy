@@ -61,7 +61,7 @@ pwsh scripts/Sync-LibraryCoverNames.ps1 [-LibraryRoot "Z:\\JAV"] [-DryRun | -For
 # 把历史 movie.nfo 改名成「与视频同名」的 <CARID> <title>.nfo（极影视/Kodi/Plex 都认）：
 uv run python -m javlibraryscrapy.cli.normalize_nfo --library-root "Z:\\Private\\JAV"          # dry-run
 uv run python -m javlibraryscrapy.cli.normalize_nfo --library-root "Z:\\Private\\JAV" --apply  # 真改名
-uv run python -m javlibraryscrapy.cli.normalize_nfo --library-root "Z:\\Private\\JAV" --apply --prune-legacy  # 改名 + 删掉 movie.nfo 残留
+uv run python -m javlibraryscrapy.cli.normalize_nfo --library-root "Z:\\Private\\JAV" --apply --prune-legacy  # 改名 + 删掉「内容完全相同」的 movie.nfo 残留（内容不同的保留）
 
 # 端到端工作流：移动大视频 → 去除 "@" 前缀 → 抓取
 uv run python -m javlibraryscrapy.cli.workflow <download_path> <intermediate_path> <output_path> [--min-size 500] [--preview]

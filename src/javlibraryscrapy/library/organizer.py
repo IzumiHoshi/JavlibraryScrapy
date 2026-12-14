@@ -1063,20 +1063,32 @@ def _copy_wanted_files(src_dir: Path, dst_dir: Path) -> Dict[str, int]:
     wanted_patterns: List[str] = []
     wanted_patterns.extend(COVER_NAMES)      # poster / folder / cover
     wanted_patterns.extend(FANART_NAMES)     # fanart
-    wanted_patterns.append("*.nfo")          # 任意 NFO（含历史 movie.nfo / <carid>.nfo）
     wanted_patterns.extend(["sample_*.jpg", "sample_*.png"])  # samples
 
     # NFO 目标名：与视频同名（= 目录名，整理时视频按 ``<CARID> <title>.<ext>`` 落地）
     nfo_dst = nfo_path_for_folder(dst_dir)
+    # 只搬 find_nfo() 选中的那一个 NFO：一个目录里可能有多个 NFO（movie.nfo /
+    # <CARID>.nfo / 同名），按 glob 顺序随便挑一个会把「名字用的元数据」和
+    # 「落地的元数据」搞成两份不同的东西。
+    nfo_src = find_nfo(src_dir)
+    if nfo_src is not None:
+        if nfo_dst.exists():
+            out["skipped"] += 1
+        else:
+            try:
+                shutil.copy2(nfo_src, nfo_dst)
+                out["copied"] += 1
+                if nfo_dst.name != nfo_src.name:
+                    logger.info(f"NFO 按视频同名落地：{nfo_src.name} → {nfo_dst.name}")
+            except OSError as e:
+                logger.warning(f"复制 {nfo_src.name} -> {nfo_dst} 失败：{e}")
+                out["errors"] += 1
 
-    seen: set[str] = set()  # dedupe（多个 pattern 会重复命中同一个 nfo）
     for pattern in wanted_patterns:
         for src_file in src_dir.glob(pattern):
-            if not src_file.is_file() or src_file.name in seen:
+            if not src_file.is_file():
                 continue
-            seen.add(src_file.name)
-            is_nfo = src_file.suffix.lower() == ".nfo"
-            dst_file = nfo_dst if is_nfo else (dst_dir / src_file.name)
+            dst_file = dst_dir / src_file.name
             if dst_file.exists():
                 # 已存在（之前整理过）→ 跳过，不覆盖
                 out["skipped"] += 1
@@ -1084,8 +1096,6 @@ def _copy_wanted_files(src_dir: Path, dst_dir: Path) -> Dict[str, int]:
             try:
                 shutil.copy2(src_file, dst_file)
                 out["copied"] += 1
-                if is_nfo and dst_file.name != src_file.name:
-                    logger.info(f"NFO 按视频同名落地：{src_file.name} → {dst_file.name}")
             except OSError as e:
                 logger.warning(f"复制 {src_file.name} -> {dst_file} 失败：{e}")
                 out["errors"] += 1
@@ -1742,18 +1752,17 @@ def organize_movie(
         wanted_patterns: List[str] = []
         wanted_patterns.extend(COVER_NAMES)
         wanted_patterns.extend(FANART_NAMES)
-        wanted_patterns.append("*.nfo")
         wanted_patterns.extend(["sample_*.jpg", "sample_*.png"])
         nfo_dst = nfo_path_for_folder(dest_dir)
+        # NFO 单独列：只搬 find_nfo() 选中的那一个（与执行路径一致）
+        nfo_src = find_nfo(wanted_dir)
+        if nfo_src is not None:
+            _add_plan(f"[copy] {nfo_src.name} -> {nfo_dst}")
         for pattern in wanted_patterns:
             for src_file in wanted_dir.glob(pattern):
                 if src_file.is_file() and src_file.name not in planned_files:
                     planned_files.add(src_file.name)
-                    dst_file = (
-                        nfo_dst if src_file.suffix.lower() == ".nfo"
-                        else dest_dir / src_file.name
-                    )
-                    _add_plan(f"[copy] {src_file.name} -> {dst_file}")
+                    _add_plan(f"[copy] {src_file.name} -> {dest_dir / src_file.name}")
         # NAS 下载（与执行路径共用 _pick_download_for_code：多候选逐个尝试 + 多车牌分组）
         scan_errors: List[str] = []
         (

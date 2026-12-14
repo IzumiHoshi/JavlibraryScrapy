@@ -18,8 +18,9 @@
     uv run python -m javlibraryscrapy.cli.normalize_nfo --library-root "Z:\\Private\\JAV" --apply --prune-legacy
     uv run python -m javlibraryscrapy.cli.normalize_nfo --library-root "Z:\\Private\\JAV" --apply --limit 10
 
-``--prune-legacy`` 会在同名 NFO 就位后删掉 ``movie.nfo`` / ``<CARID>.nfo`` 等重复
-NFO（默认只改名、不删文件）。
+``--prune-legacy`` 会在同名 NFO 就位后删掉**内容完全相同**的 ``movie.nfo`` /
+``<CARID>.nfo``（内容不同的一律保留并报 warning，退出码 1）。默认只改名、不删
+任何文件；冲突目录（目标名已存在）也一律不清理。
 """
 
 from __future__ import annotations
@@ -29,11 +30,12 @@ import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator, List, Optional
+from typing import Iterable, Iterator, List, Optional
 
 from javlibraryscrapy.utils.nfo import (
     VIDEO_EXTENSIONS,
     find_nfo,
+    install_no_clobber,
     nfo_path_for_folder,
     pick_video,
 )
@@ -41,9 +43,19 @@ from javlibraryscrapy.utils.nfo import (
 logger = logging.getLogger("normalize_nfo")
 
 
-def iter_video_folders(root: Path) -> Iterator[Path]:
-    """递归产出「含视频文件」的目录（不深入影片目录以下的层级）。"""
-    for dirpath, dirnames, filenames in os.walk(root):
+def iter_video_folders(root: Path, errors: Optional[List[str]] = None) -> Iterator[Path]:
+    """递归产出「含视频文件」的目录（不深入影片目录以下的层级）。
+
+    ``errors`` 非 None 时，遍历失败的目录会记进去（``os.walk`` 默认静默吞掉
+    这些错误，会让迁移「看起来成功、实际漏扫」）。
+    """
+    def _onerror(e: OSError) -> None:
+        msg = f"遍历失败：{getattr(e, 'filename', '?')}：{e}"
+        logger.warning(msg)
+        if errors is not None:
+            errors.append(msg)
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_onerror):
         dirnames[:] = [d for d in dirnames if not d.startswith(".")]
         if any(f.lower().endswith(tuple(VIDEO_EXTENSIONS)) for f in filenames):
             yield Path(dirpath)
@@ -57,22 +69,53 @@ class Stats:
     already_ok: int = 0         # 已是同名
     renamed: int = 0            # 已改名（或 dry-run 下计划改名）
     pruned: int = 0             # 删掉的重复 NFO（--prune-legacy）
+    kept: List[str] = field(default_factory=list)       # 内容不同 / 读不了的 NFO（保留）
     conflicts: List[str] = field(default_factory=list)  # 同名已存在，未动
     errors: List[str] = field(default_factory=list)
 
 
-def _prune_legacy(folder: Path, target: Path, *, apply: bool, stats: Stats) -> List[str]:
-    """删掉除 ``target`` 之外的 ``*.nfo``（``movie.nfo`` / ``<CARID>.nfo`` 残留）。"""
+def _prune_legacy(
+    folder: Path,
+    target: Path,
+    *,
+    apply: bool,
+    stats: Stats,
+    keep: Iterable[Path] = (),
+) -> List[str]:
+    """删掉与 ``target`` **内容完全相同**的其它 ``*.nfo``。
+
+    只清理确认重复的文件：内容不一致（或读不了）的一律保留并记 warning ——
+    那些可能带着别处没有的元数据，删掉不可恢复。``keep`` 里的文件跳过
+    （dry-run 时用来排除「即将被改名」的源文件）。
+    """
     lines: List[str] = []
+    keep_names = {p.name for p in keep}
     try:
         extras = [
             p for p in folder.iterdir()
-            if p.is_file() and p.suffix.lower() == ".nfo" and p.name != target.name
+            if p.is_file() and p.suffix.lower() == ".nfo"
+            and p.name != target.name and p.name not in keep_names
         ]
     except OSError as e:
         stats.errors.append(f"{folder}：列目录失败：{e}")
         return lines
+    try:
+        target_size = target.stat().st_size
+    except OSError as e:
+        stats.errors.append(f"{folder}：读 {target.name} 失败：{e}")
+        return lines
+
     for p in extras:
+        try:
+            identical = p.stat().st_size == target_size and p.read_bytes() == target.read_bytes()
+        except OSError as e:
+            stats.kept.append(f"{folder}：{p.name}（读取失败：{e}）")
+            logger.warning(f"无法确认是否重复，保留 {p}：{e}")
+            continue
+        if not identical:
+            stats.kept.append(f"{folder}：{p.name}")
+            logger.warning(f"内容与 {target.name} 不同，保留 {p}")
+            continue
         if not apply:
             stats.pruned += 1
             lines.append(f"[计划] 删除重复 NFO {p.name}  ({folder})")
@@ -99,8 +142,10 @@ def normalize_folder(
 ) -> List[str]:
     """处理单个目录；返回计划/结果的描述列表（无需处理时为空）。
 
-    ``prune_legacy=True`` 时，在同名 NFO 就位后删掉 ``movie.nfo`` /
-    ``<CARID>.nfo`` 等重复 NFO（``apply=False`` 时只列计划）。
+    ``prune_legacy=True`` 时，在同名 NFO 就位后删掉**内容完全相同**的
+    ``movie.nfo`` / ``<CARID>.nfo`` 等重复 NFO（内容不同的保留；
+    ``apply=False`` 时只列计划）。冲突目录（同名 NFO 已存在且来源不同）
+    一律不清理，留给人工判断。
     """
     lines: List[str] = []
     video = pick_video(folder)
@@ -121,18 +166,24 @@ def normalize_folder(
         msg = f"{folder}：{src.name} 与 {target.name} 同时存在，跳过（未覆盖）"
         stats.conflicts.append(msg)
         logger.warning(msg)
-        if prune_legacy:
-            lines.extend(_prune_legacy(folder, target, apply=apply, stats=stats))
         return lines
 
     if not apply:
         stats.renamed += 1
         lines.append(f"[计划] {src.name} → {target.name}  ({folder})")
         if prune_legacy:
-            lines.extend(_prune_legacy(folder, target, apply=False, stats=stats))
+            # 源文件会被改名成 target，dry-run 时别把它算成「待删除」
+            lines.extend(
+                _prune_legacy(folder, target, apply=False, stats=stats, keep=(src,))
+            )
         return lines
     try:
-        src.rename(target)
+        install_no_clobber(src, target)
+    except FileExistsError:
+        msg = f"{folder}：{target.name} 在迁移过程中被并发写入，跳过（未覆盖）"
+        stats.conflicts.append(msg)
+        logger.warning(msg)
+        return lines
     except OSError as e:
         msg = f"{folder}：改名失败 {src.name} → {target.name}：{e}"
         stats.errors.append(msg)
@@ -164,7 +215,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--prune-legacy",
         action="store_true",
-        help="同名 NFO 就位后删掉 movie.nfo / <CARID>.nfo 等重复 NFO（默认保留）",
+        help="同名 NFO 就位后，删掉**内容完全相同**的 movie.nfo / <CARID>.nfo 重复文件"
+        "（内容不同的一律保留；默认完全不删）",
     )
     parser.add_argument(
         "--limit",
@@ -203,7 +255,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     logger.info(f"扫描：{root}")
     stats = Stats()
     processed = 0
-    for folder in iter_video_folders(root):
+    for folder in iter_video_folders(root, errors=stats.errors):
         if args.limit is not None and processed >= args.limit:
             logger.info(f"--limit={args.limit} 已达到，停止")
             break
@@ -222,11 +274,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         f"完成：目录 {stats.folders}，已同名 {stats.already_ok}，"
         f"{'改名' if args.apply else '待改名'} {stats.renamed}，"
         f"重复 NFO {'已删' if args.apply else '待删'} {stats.pruned}，"
+        f"内容不同保留 {len(stats.kept)}，"
         f"无 NFO {stats.no_nfo}，冲突 {len(stats.conflicts)}，失败 {len(stats.errors)}"
     )
+    if stats.kept:
+        logger.warning(
+            f"{len(stats.kept)} 个 NFO 与目标内容不同，已保留（未删除），建议人工确认"
+        )
     if not args.apply:
         logger.info("DRY-RUN：加 --apply 才会真正改名")
-    return 1 if stats.errors else 0
+    return 1 if (stats.errors or stats.kept) else 0
 
 
 if __name__ == "__main__":

@@ -94,6 +94,7 @@ function Get-FolderAssets {
         nfo      = $null; nfoFound = $false
         poster   = $null; posterFound = $false
         fanart   = $null; fanartFound = $false
+        files    = @()   # 本目录枚举结果，caller 复用（避免二次 Get-ChildItem）
     }
 
     if (-not (Test-Path -LiteralPath $Folder -PathType Container)) {
@@ -107,6 +108,7 @@ function Get-FolderAssets {
     } catch {
         return $result
     }
+    $result.files = $files
 
     # ---- 纯 .NET 路径：兼容 UNC + 加速 ----
     # 1. 找 NFO
@@ -234,8 +236,8 @@ foreach ($entry in $folders) {
     if (-not $assets.nfoFound) {
         $stats.nfo_skipped++
     } else {
-        # 目标名 = 与视频同名（找不到视频时退回目录名）
-        $videos = @(Get-ChildItem -LiteralPath $folderPath -File -ErrorAction SilentlyContinue |
+        # 目标名 = 与视频同名（找不到视频时退回目录名）；复用 Get-FolderAssets 的枚举结果
+        $videos = @($assets.files |
                     Where-Object { $_.Extension -match '^\.(mp4|mkv|avi|wmv|ts|iso|m2ts|flv)$' } |
                     Sort-Object Length -Descending)
         $stem = if ($videos.Count -gt 0) { $videos[0].BaseName } else { Split-Path -Leaf $folderPath }

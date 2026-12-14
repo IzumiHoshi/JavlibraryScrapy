@@ -299,7 +299,11 @@ def scan_library(
             )
             has_samples = any(f.startswith("sample_") for f in filenames)
 
-            if has_video_here or (has_nfo and has_cover) or (has_cover and has_samples):
+            # 没视频的目录只有「目录名能解析出车牌 + 有封面」才算影片目录
+            # （organize 完还没搬视频的中间态）。否则像「一个有 cover 和随手放的
+            # nfo 的父目录」会被当成影片，把下面真正的影片目录整片跳过。
+            looks_like_movie_meta = has_cover and _parse_carid(Path(dirpath).name) is not None
+            if has_video_here or (looks_like_movie_meta and (has_nfo or has_samples)):
                 movie_dirs.append(Path(dirpath))
                 # 不再深入该目录
                 dirnames[:] = []
