@@ -96,6 +96,15 @@ class Settings(BaseSettings):
         default=ROOT / "output" / "library_index.json",
         description="本地库索引输出路径。",
     )
+    organize_accept_complete_partials: bool = Field(
+        default=False,
+        alias="ORGANIZE_ACCEPT_COMPLETE_PARTIALS",
+        description=(
+            "整理时是否接受「还带 .part/.xltd 后缀、但内容其实已经完整」的视频。"
+            "开启后由 library.partials 做内容校验（容器可解析 + 头/中/尾抽样解码"
+            "无错 + 全文件无全零块），三关全过才当正片搬走；不通过仍按未下完处理。"
+        ),
+    )
 
     # ---- 最想要列表（Most Wanted）----
     mostwanted_library_root: Optional[Path] = Field(

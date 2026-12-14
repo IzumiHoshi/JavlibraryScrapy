@@ -516,6 +516,10 @@ def register(app: FastAPI) -> None:
             if getattr(settings, "proxy_javbus_enabled", False)
             else None
         )
+        # 下载器卡在 9x% 但正片其实已下完（文件名仍带 .part）时是否按正片整理
+        accept_partials = bool(
+            getattr(settings, "organize_accept_complete_partials", False)
+        )
 
         missing = []
         if not mw_root:
@@ -555,6 +559,7 @@ def register(app: FastAPI) -> None:
                 dry_run=dry_run,
                 javbus_url=javbus_url,
                 javbus_proxy=javbus_proxy,
+                accept_complete_partials=accept_partials,
             )
         )
 

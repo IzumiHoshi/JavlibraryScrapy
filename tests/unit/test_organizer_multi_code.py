@@ -203,7 +203,7 @@ def test_single_file_item_is_organizable(tmp_path, monkeypatch):
     f = tmp_path / "ABC-123.mp4"
     f.write_bytes(b"x" * 10)
 
-    item, selected, others, other_codes, _ = og._pick_download_for_code(
+    item, selected, others, other_codes, _, _verified = og._pick_download_for_code(
         tmp_path, "ABC-123"
     )
 
@@ -270,7 +270,7 @@ def test_pick_download_skips_unusable_larger_candidate(tmp_path, monkeypatch):
     pack_b.mkdir()
     (pack_b / "ABC-123.mp4").write_bytes(b"b" * 10)
 
-    item, selected, _, _, _ = og._pick_download_for_code(nas_root, "ABC-123")
+    item, selected, _, _, _, _verified = og._pick_download_for_code(nas_root, "ABC-123")
 
     assert item == pack_b
     assert [p.name for p in selected] == ["ABC-123.mp4"]
@@ -350,7 +350,8 @@ def test_move_videos_never_overwrites_existing_destination(tmp_path, monkeypatch
     stats = og._move_videos([src], "ABC-123", "标题", dst_dir)
 
     assert stats["moved"] == []
-    assert stats["skipped"][0]["reason"] == "exists"
+    # 目标存在但内容不同（同大小也不行）→ 保留源、报冲突，绝不假定是重复副本
+    assert stats["skipped"][0]["reason"] in ("exists", "exists_conflict")
     assert dst.read_bytes() == b"user-existing-video"
     assert src.exists()
 
@@ -432,7 +433,7 @@ def test_range_named_file_is_not_multi_code(tmp_path, monkeypatch):
     assert og._name_matches("ABC-123~125.mp4", "ABC-125", expand_ranges=False) is False
     assert og._name_matches("ABC-123~125", "ABC-125", expand_ranges=True) is True
 
-    item, selected, *_ = og._pick_download_for_code(tmp_path, "ABC-125")
+    item, selected, *_rest = og._pick_download_for_code(tmp_path, "ABC-125")
     assert item is None
     assert selected == []
 

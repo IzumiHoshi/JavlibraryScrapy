@@ -204,6 +204,10 @@ uv run python tests/integration/test_gallery_server_library.py # 离线跑画廊
   - **路径归一化**（commit `c0ab1d7`）：用户传入的 `LIBRARY_ROOT` 和索引里已存的路径可能一个用映射盘（`Z:\JAV`）一个用 UNC（`\\nas\JAV`），形参上看着不一样但其实指向同一物理卷；服务启动 / 扫描 / 查询时统一走规范化比较，避免"索引被判定为 root 不一致 → 强制重扫"的误判。
   - `/api/local-cover` 读本地 `poster.jpg`（按 poster/folder/cover 顺序自动挑选，受 `library_root` 越界检查保护）
   - 前端入口 `src/javlibraryscrapy/static/index.html` 重构为支持 `/wanted` + `/library` 双路由 + 顶部导航 + badge tooltip + 搜索/分页/翻页/打开文件夹 + 双页面共用的海报灯箱（commit `0471157`）。原 117 KB 单 HTML 拆为 `static/index.html`（入口 HTML）+ `css/{app,responsive}.css` + `js/{main,utils,month-picker,tooltip,lightbox,wanted,library}.js`，每个 JS 文件 <900 行，最大文件是 `wanted.js`（869 行）而非 2901 行。
+- `src/javlibraryscrapy/library/partials.py` — 「完整 .part 识别」：下载器常卡在 9x% 不动，正片其实已下完但文件名一直保留 `.part`/`.xltd`。光看后缀判断不了，光看 ffprobe 能读时长也不够（moov 在、但中间整段是零）。所以用三道闸判定：① ffprobe 能解析容器且时长合理；② 头/中/尾抽样解码 `-v error` 无报错；③ 全文件等距抽 64 个 64KB 块，不能出现「几乎全零」的空洞。三道全过才算完整。提供 `split_partial_name()` / `verify_partial()` / `verify_partial_cached()` / `iter_partials()`，CLI 体检：
+  `uv run python -m javlibraryscrapy.library.partials --root "Z:\\Private\\UnScraper" [--code ABC-123] [--min-size 1] [--json out.json]`
+  需要 `ffprobe`/`ffmpeg` 在 PATH（可用 `FFMPEG_BIN`/`FFPROBE_BIN` 覆盖）；找不到工具时一律判「不可校验」，绝不瞎猜。
+- `src/javlibraryscrapy/library/organizer.py` 的接入：`organize_movie(..., accept_complete_partials=True)`（对应 `.env` 的 `ORGANIZE_ACCEPT_COMPLETE_PARTIALS`）时，带 `.part` 后缀但校验通过的文件会被当正片搬走（目标名去掉标记、用真实扩展名 `.mp4`），并通过返回值的 `verified_partials` 暴露；校验不通过仍按未下完处理（源目录保留）。此外 `_safe_exists()` 兜住 SMB 上「刚删/刚搬走的路径 stat 抛 WinError 59」的问题。
 - `scripts/Sync-LibraryCoverNames.ps1` — 一次性工具：把本地库里 `<carid> <title>-poster.jpg` / `...-fanart.jpg` / `<carid> <title>.nfo` 这类本机实际命名，复制一份成 `library_scanner` 识别的标准名（`poster.jpg` / `fanart.jpg` / `movie.nfo`）。原文件不动；`-DryRun` 只打印计划，`-Force` 覆盖已存在的标准名文件。一次 `Get-ChildItem` 拿齐文件夹内容再做批量决策，避免大量 PSObject 实例化。
 
 ## 仓库布局（精选）
@@ -234,6 +238,7 @@ SCRAPLING_HEADLESS=true
 SCRAPLING_TIMEOUT=30000                   # 毫秒；JAVLibrary 内部用 90 秒
 LIBRARY_ROOT=Z:\JAV                       # 本地影片库根目录；不设则禁用本地库功能
 LIBRARY_INDEX=output/library_index.json   # 索引输出路径（已 gitignore）
+ORGANIZE_ACCEPT_COMPLETE_PARTIALS=false   # 整理时是否接受「内容已完整但还带 .part」的文件（默认关）
 MOSTWANTED_INDEX=output/javlibrary_movies.json # wanted JSON 路径（默认 output/）
 MAGNETS_INDEX=output/magnets.json         # 磁力结果 JSON 路径（默认 output/）
 ZSPACE_ENABLED=false                       # 极空间 NAS 集成（所有 ZSPACE_* 都在 .env，运行时只读）
