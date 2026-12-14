@@ -283,7 +283,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
     if not args.apply:
         logger.info("DRY-RUN：加 --apply 才会真正改名")
-    return 1 if (stats.errors or stats.kept) else 0
+    return 1 if stats.errors else 0
 
 
 if __name__ == "__main__":
