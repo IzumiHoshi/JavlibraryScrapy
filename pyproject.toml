@@ -28,6 +28,8 @@ javlibraryscrapy-export = "javlibraryscrapy.cli.export_mostwanted:main"
 javlibraryscrapy-workflow = "javlibraryscrapy.cli.workflow:main"
 # 把视频文件按大小过滤后移动
 javlibraryscrapy-move = "javlibraryscrapy.cli.move_videos:main"
+# 极空间下载任务管理（列出 / 清理僵尸任务）
+javlibraryscrapy-zspace-tasks = "javlibraryscrapy.cli.zspace_tasks:main"
 # 去除文件名中 @ 符号之前的内容
 javlibraryscrapy-rename = "javlibraryscrapy.cli.rename_at_symbol:main"
 # 补齐本地库缺失的 NFO / 封面 / 样图

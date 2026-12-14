@@ -244,19 +244,93 @@ class ZSpaceClient:
         except (httpx.HTTPError, ValueError) as e:
             raise ZSpaceError(f"{type(e).__name__}: {e}") from e
 
-    async def list_downloads(self) -> Dict[str, Any]:
-        """列出当前 NAS 下载任务（POST ``/downloader/list`` body ``{}``）。
+    async def list_downloads(
+        self,
+        *,
+        only_loading: bool = False,
+        all_tasks: bool = False,
+    ) -> Dict[str, Any]:
+        """列出当前 NAS 下载任务（POST ``/downloader/list``）。
 
         vendored patch (2026-08-23)：list 端点也能跑通，但需要 cookies 里带
         ``nas_id``（=qc_name）。Vendored client 之前 cookies 没存这个字段。
+
+        服务端默认只回最近 20 条（``total`` 可能是 100+），所以：
+
+        - ``only_loading=True`` → body ``{"type": "loading"}``，只回未完成的任务
+          （实测返回全部未完成项，不受 20 条窗口限制）；
+        - ``all_tasks=True`` → body ``{"size": <total>}``，一次拿全（默认 169 条）。
+
+        两个开关同时给时 ``only_loading`` 优先。
         """
         nas = await self._ensure_client()
+        body: Dict[str, Any] = {}
         try:
-            return await nas.post("/downloader/list", {})
+            if only_loading:
+                body["type"] = "loading"
+            elif all_tasks:
+                # 先拿一次默认窗口读出 total，再按 total 取全量；两次请求之间任务数
+                # 可能变化（新任务 / 有人删任务），所以多要一点并复查一次。
+                first = await nas.post("/downloader/list", {})
+                total = int((first.get("data") or {}).get("total") or 0)
+                if total > 0:
+                    body["size"] = str(total + 50)
+            res = await nas.post("/downloader/list", body)
+            if all_tasks and not only_loading:
+                data = res.get("data") or {}
+                got = len(data.get("list") or [])
+                total = int(data.get("total") or 0)
+                if total and got < total:
+                    # 仍被截断（任务数在两次请求之间涨了）→ 再要一次更大的窗口
+                    res = await nas.post(
+                        "/downloader/list", {"size": str(total + 200)}
+                    )
+            return res
         except RuntimeError as e:
             raise ZSpaceError(str(e)) from e
         except (httpx.HTTPError, ValueError) as e:
             raise ZSpaceError(f"{type(e).__name__}: {e}") from e
+
+    async def list_tasks(
+        self, *, only_loading: bool = False, all_tasks: bool = False
+    ) -> List[Dict[str, Any]]:
+        """``list_downloads()`` 的归一化版本：直接返回 ``data.list``。"""
+        res = await self.list_downloads(
+            only_loading=only_loading, all_tasks=all_tasks
+        )
+        data = res.get("data") if isinstance(res, dict) else None
+        tasks = (data or {}).get("list") if isinstance(data, dict) else None
+        return list(tasks or [])
+
+    async def delete_task(
+        self, task_id: str, *, task_type: str = "bt"
+    ) -> Dict[str, Any]:
+        """删除一个下载任务（POST ``/downloader/del``）。
+
+        **注意**：极空间删任务**不会删文件** —— 任务消失后，下载目录里的
+        半成品会变成孤儿数据，需要调用方自己决定要不要清理。
+
+        端点参数（2026-12 实测）：
+
+        - 必须 **form 编码**（``application/x-www-form-urlencoded``）；
+        - 字段是 ``id`` + ``type``（``bt``）；``ids`` / ``task_ids`` / ``id_list``
+          等写法一律返回 ``N202003 参数错误``。
+
+        返回 NAS 原始 dict（``code`` 为 ``200`` 表示成功）；业务失败不抛异常，
+        由调用方判断 ``code``。
+        """
+        nas = await self._ensure_client()
+        try:
+            return await nas.post(
+                "/downloader/del",
+                {"id": str(task_id), "type": task_type or "bt"},
+                as_form=True,
+            )
+        except RuntimeError as e:
+            raise ZSpaceError(str(e)) from e
+        except (httpx.HTTPError, ValueError) as e:
+            raise ZSpaceError(f"{type(e).__name__}: {e}") from e
+
 
     # ------------------------------------------------------------------ #
     # 下载代码集：wanted 页用，给每张卡片标 NAS 下载状态
