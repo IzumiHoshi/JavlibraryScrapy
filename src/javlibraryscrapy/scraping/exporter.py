@@ -6,7 +6,7 @@
 输出布局（每部影片，默认）：
     <output_root>/<CARID> <title>/
         ├── <CARID> <title>.<ext>    # 视频（move_video=True 时）
-        ├── movie.nfo                # NFO（Kodi/Plex 兼容）
+        ├── <CARID> <title>.nfo      # NFO（与视频同名；Kodi/Plex/极影视通用）
         ├── poster.jpg               # JAVLibrary 缩略图
         ├── fanart.jpg               # JAVBus 原图
         └── sample_NNN.jpg           # JAVBus sample waterfall（NN 从 001 起）
@@ -44,6 +44,7 @@ from urllib3.exceptions import InsecureRequestWarning
 
 from javlibraryscrapy.scraping.javbus import JavbusSpider
 from javlibraryscrapy.utils.filesave import write_xml
+from javlibraryscrapy.utils.nfo import nfo_path_for_folder
 
 # 走代理时显式 ``verify=False``（MITM 自签 CA），urllib3 会刷屏；
 # 统一静默，与 cli/gallery.py 入口行为一致。
@@ -274,10 +275,12 @@ class MovieExporter(JavbusSpider):
             if self.move_video:
                 self._move_video(info, carid, title, save_dir)
 
-            # 2. 写 NFO（统一名 movie.nfo）
-            # ``overwrite_nfo=False`` 时若 movie.nfo 已存在则跳过（不主动覆写）；
+            # 2. 写 NFO（与视频同名，如 ``ABF-340 标题.nfo``）
+            # 极影视只把「与视频同名的 NFO」当作本地元数据，``movie.nfo`` 会被
+            # 云端匹配结果压住；Kodi/Plex 同样认同名 NFO，所以统一用同名。
+            # ``overwrite_nfo=False`` 时同名 NFO 已存在则跳过（不主动覆写）；
             # cover / fanart / samples 的"存在则跳过"在各自 helper 里。
-            nfo_path = save_dir / "movie.nfo"
+            nfo_path = nfo_path_for_folder(save_dir)
             if self.overwrite_nfo or not nfo_path.exists():
                 write_xml(nfo_path, info)
 

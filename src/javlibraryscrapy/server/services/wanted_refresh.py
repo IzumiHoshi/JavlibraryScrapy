@@ -718,8 +718,9 @@ def scrape_one_javbus(
             "saved": {cover, samples} | None # 本地库落地结果
         }``
 
-    ``mw_root`` 非空时把 movie.nfo / fanart.jpg / poster.jpg（来自 cover_url）落到
-    ``<root>/<CARID> <title>/`` 下，并回填 ``sample_cache`` 计数。
+    ``mw_root`` 非空时把 NFO（与视频同名 ``<CARID> <title>.nfo``）/ fanart.jpg /
+    poster.jpg（来自 cover_url）落到 ``<root>/<CARID> <title>/`` 下，并回填
+    ``sample_cache`` 计数。
 
     ``cover_url`` 是 JAVLibrary 缩略图 URL；传入后会从 JAVLibrary 下载 poster.jpg
     （之前的实现漏掉了这个参数，导致单部刷新永远不下 poster.jpg —— 已修复）。

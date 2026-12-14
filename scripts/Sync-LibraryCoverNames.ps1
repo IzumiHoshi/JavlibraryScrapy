@@ -6,12 +6,14 @@
     原 ``library_scanner.scan_movie_folder`` 只识别：
         - poster.{jpg,png,jpeg}  / folder.{jpg,png}     / cover.{jpg,png,jpeg}
         - fanart.{jpg,png,jpeg}
-        - movie.nfo  /  <carid>.nfo
+        - NFO：与视频同名 / <目录名>.nfo / movie.nfo / <carid>.nfo / 唯一的 *.nfo
 
     但本机实际命名约定是 ``<carid> <title>-poster.jpg``、``...-fanart.jpg``、
-    ``<carid> <title>.nfo``（含车牌与标题），导致库全部判为无 NFO/无海报。
+    ``<carid> <title>.nfo``（含车牌与标题），导致库全部判为无海报。
 
     本脚本不动原文件，把每部影片对应的 NFO / poster / fanart 复制一份成标准名。
+    NFO 的标准名是**与视频同名**（``<carid> <title>.nfo``）—— 极影视/Kodi/Plex
+    都认这个名字；``movie.nfo`` 会被极影视的云端匹配压住，不再是目标名。
     优化：
         - 一次 Get-ChildItem 拿全文件夹下所有相关文件，避免重复 IO
         - 跳过 Get-ChildItem 用 [System.IO.File]::Exists 测单个文件
@@ -232,17 +234,17 @@ foreach ($entry in $folders) {
     if (-not $assets.nfoFound) {
         $stats.nfo_skipped++
     } else {
-        $movieNfo = Join-Path $folderPath 'movie.nfo'
-        $caridNfo = Join-Path $folderPath ($entry.carid + '.nfo')
+        # 目标名 = 与视频同名（找不到视频时退回目录名）
+        $videos = @(Get-ChildItem -LiteralPath $folderPath -File -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Extension -match '^\.(mp4|mkv|avi|wmv|ts|iso|m2ts|flv)$' } |
+                    Sort-Object Length -Descending)
+        $stem = if ($videos.Count -gt 0) { $videos[0].BaseName } else { Split-Path -Leaf $folderPath }
+        $target = Join-Path $folderPath ($stem + '.nfo')
 
-        # 优先 carid.nfo（扫描器第二优先级）
-        $target = $caridNfo
-        $exists = [System.IO.File]::Exists($target)
-        if ($exists -and -not $Force) {
-            $target = $movieNfo
-            $exists = [System.IO.File]::Exists($target)
-        }
-        if ($exists -and -not $Force) {
+        if ([System.IO.File]::Equals($assets.nfo, $target)) {
+            $nfoAction = 'exists'
+            $stats.nfo_exists++
+        } elseif ([System.IO.File]::Exists($target) -and -not $Force) {
             $nfoAction = 'exists'
             $stats.nfo_exists++
         } else {

@@ -39,6 +39,7 @@ from javlibraryscrapy.library.backfill import (  # noqa: E402
     iter_movie_folders,
 )
 from javlibraryscrapy.scraping.exporter import MovieExporter  # noqa: E402
+from javlibraryscrapy.utils.nfo import nfo_path_for_folder  # noqa: E402
 
 
 # --------------------------------------------------------------------------- #
@@ -362,13 +363,14 @@ class TestMovieExporterOverwriteNfo:
             assert exporter.overwrite_nfo is True
 
     def test_overwrite_nfo_false_protects_existing(self):
-        """``overwrite_nfo=False`` + NFO 已存在 → 跳过 write_xml（不抛错）。"""
+        """``overwrite_nfo=False`` + 同名 NFO 已存在 → 跳过写入（不抛错）。"""
         with tempfile.TemporaryDirectory() as tmp:
             tmp_p = Path(tmp)
             target = tmp_p / "ABF-340 title"
             target.mkdir()
-            # NFO 已存在
-            (target / "movie.nfo").write_text(
+            (target / "video.mkv").write_bytes(b"\x00" * 1024)
+            # NFO 已存在（与视频同名 video.nfo）
+            (target / "video.nfo").write_text(
                 "<movie><title>existing</title></movie>", encoding="utf-8"
             )
 
@@ -383,8 +385,8 @@ class TestMovieExporterOverwriteNfo:
                 title = info["title"]
                 save_dir = tmp_p / f"{carid} {title}"
                 save_dir.mkdir(parents=True, exist_ok=True)
-                # 仅当 overwrite_nfo=True 或 NFO 不存在时才写
-                nfo_path = save_dir / "movie.nfo"
+                # 仅当 overwrite_nfo=True 或同名 NFO 不存在时才写
+                nfo_path = nfo_path_for_folder(save_dir)
                 if exporter.overwrite_nfo or not nfo_path.exists():
                     nfo_path.write_text(
                         "<movie><title>overwritten</title></movie>", encoding="utf-8"
@@ -396,7 +398,7 @@ class TestMovieExporterOverwriteNfo:
                 "carid": "ABF-340",
                 "title": "title",
             }))
-            content = (target / "movie.nfo").read_text(encoding="utf-8")
+            content = (target / "video.nfo").read_text(encoding="utf-8")
             assert "existing" in content
             assert "overwritten" not in content
 

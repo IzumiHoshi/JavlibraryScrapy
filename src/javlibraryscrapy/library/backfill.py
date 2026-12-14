@@ -1,10 +1,14 @@
 """本地库「补齐缺失文件」核心逻辑。
 
-检查每个车牌目录下 ``movie.nfo / poster.jpg / fanart.jpg / sample_NNN.jpg``
+检查每个车牌目录下 ``NFO（与视频同名）/ poster.jpg / fanart.jpg / sample_NNN.jpg``
 的存在性，缺失则调 :class:`MovieExporter` 走 JAVBus 抓取 + 文件落地；
 MovieExporter 内部的 ``_place_fanart`` / ``_download_javlibrary_cover`` /
 ``_move_samples_to_target`` 自带 ``.exists()`` 幂等检查，``overwrite_nfo=False``
 显式控制 NFO 不被覆写 —— **绝不触碰已有文件**。
+
+NFO 命名：新写的一律是 ``<视频名>.nfo``；历史目录里的 ``movie.nfo`` 会在补齐前
+被改名成同名（:func:`javlibraryscrapy.utils.nfo.normalize_nfo_name`），避免两个
+NFO 并存、也避免极影视读不到本地元数据。
 
 不修改 / 移动 / 删除视频文件；车牌目录下**必须含视频文件**才会被处理
 （纯空目录无意义），厂牌排除列表（HEYZO / PONDO / CARIB / OKYOHOT / LUXU / MIUM）
@@ -44,6 +48,7 @@ from javlibraryscrapy.library.scanner import (
     scan_movie_folder,
 )
 from javlibraryscrapy.scraping.exporter import MovieExporter
+from javlibraryscrapy.utils.nfo import normalize_nfo_name
 
 logger = logging.getLogger("javlibraryscrapy.backfill")
 
@@ -253,6 +258,12 @@ async def backfill_one(
 
     code = plan.carid
     parent = folder.parent
+    # 历史目录里的 movie.nfo 先改名成「与视频同名」，避免补齐后又多出一个
+    # 同名 NFO（两个 NFO 并存会让极影视/刮削器挑错）。
+    try:
+        normalize_nfo_name(folder)
+    except OSError as e:  # noqa: BLE001 - 改名失败不阻断补齐
+        logger.warning(f"[{code}] NFO 改名失败：{e}")
     # 自动策略：仅在缺失时启用覆写 / 下载，避免覆盖已有文件
     if overwrite_nfo is None:
         overwrite_nfo = not plan.has_nfo

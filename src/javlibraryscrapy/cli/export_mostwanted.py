@@ -5,7 +5,8 @@
 ``javlibrary_movies.json`` > ``output/javlibrary_movies.json``），对每部影片在
 ``<library_root>/<CARID> <title>/`` 下建一个文件夹，里面放：
 
-  - movie.nfo    —— 从 JAVBus 详情页抓到的完整元数据（Kodi/Plex 兼容）
+  - <CARID> <title>.nfo —— 从 JAVBus 详情页抓到的完整元数据（与视频同名，
+                      Kodi/Plex/极影视通用）
   - poster.jpg   —— JAVLibrary 列表的竖版缩略图（cover_url）
   - fanart.jpg   —— JAVBus 详情页的横版原图
   - sample_NNN.jpg —— JAVBus sample waterfall（默认开，可关）

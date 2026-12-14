@@ -341,7 +341,7 @@ async def step3_scrape_from_paths(
     部视频按 ``release_date`` 推到月份桶：
 
         <output_path>/<YYYY-MM>/<CARID> <title>/<CARID> <title>.<ext>
-        <output_path>/<YYYY-MM>/<CARID> <title>/movie.nfo
+        <output_path>/<YYYY-MM>/<CARID> <title>/<CARID> <title>.nfo
         <output_path>/<YYYY-MM>/<CARID> <title>/poster.jpg / fanart.jpg / sample_NNN.jpg
 
     跟 ``LIBRARY_ROOT/<YYYY-MM>/`` 布局一致。

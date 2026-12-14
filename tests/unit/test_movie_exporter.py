@@ -129,7 +129,7 @@ def test_process_movie_basic():
 
         save_dir = root / "ABF-340 Test Title"
         assert save_dir.is_dir()
-        assert (save_dir / "movie.nfo").is_file()
+        assert (save_dir / "ABF-340 Test Title.nfo").is_file()
         assert (save_dir / "fanart.jpg").is_file()
         # cover_urls 没给 → 用 fanart 兜底生成 poster.jpg（妥协：让 GUI 有图）
         assert (save_dir / "poster.jpg").is_file()
@@ -193,7 +193,7 @@ def test_move_video_empty_path():
             # path='' + 无 cover → 只写 NFO
             asyncio.run(e.process_movie(_make_info(video_path="", cover_path="")))
         # 应当不抛异常；NFO 仍写入
-        assert (root / "ABF-340 Test Title" / "movie.nfo").is_file()
+        assert (root / "ABF-340 Test Title" / "ABF-340 Test Title.nfo").is_file()
         print("✅ test_move_video_empty_path")
 
 
@@ -496,7 +496,7 @@ def test_idempotent_rerun():
 
         # 没有异常；NFO 写了
         save_dir = root / "ABF-340 Test Title"
-        assert (save_dir / "movie.nfo").is_file()
+        assert (save_dir / "ABF-340 Test Title.nfo").is_file()
         assert (save_dir / "fanart.jpg").is_file()
         assert (save_dir / "poster.jpg").is_file()
         # 第二次 cover 没东西可处理 → fanart 没被覆盖
