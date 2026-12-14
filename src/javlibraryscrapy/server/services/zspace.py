@@ -269,12 +269,23 @@ class ZSpaceClient:
             if only_loading:
                 body["type"] = "loading"
             elif all_tasks:
-                # 先拿一次默认窗口读出 total，再按 total 取全量
+                # 先拿一次默认窗口读出 total，再按 total 取全量；两次请求之间任务数
+                # 可能变化（新任务 / 有人删任务），所以多要一点并复查一次。
                 first = await nas.post("/downloader/list", {})
                 total = int((first.get("data") or {}).get("total") or 0)
                 if total > 0:
-                    body["size"] = str(total)
-            return await nas.post("/downloader/list", body)
+                    body["size"] = str(total + 50)
+            res = await nas.post("/downloader/list", body)
+            if all_tasks and not only_loading:
+                data = res.get("data") or {}
+                got = len(data.get("list") or [])
+                total = int(data.get("total") or 0)
+                if total and got < total:
+                    # 仍被截断（任务数在两次请求之间涨了）→ 再要一次更大的窗口
+                    res = await nas.post(
+                        "/downloader/list", {"size": str(total + 200)}
+                    )
+            return res
         except RuntimeError as e:
             raise ZSpaceError(str(e)) from e
         except (httpx.HTTPError, ValueError) as e:

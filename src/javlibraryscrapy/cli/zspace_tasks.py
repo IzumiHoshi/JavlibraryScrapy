@@ -35,12 +35,25 @@ from javlibraryscrapy.server.services.download_tasks import (
     DEFAULT_IDLE_HOURS,
     format_task_line,
     inspect_task,
+    is_task_finished,
+    task_changed,
     zombie_reason,
 )
 from javlibraryscrapy.server.services.zspace import ZSpaceClient, ZSpaceError
 from javlibraryscrapy.server.services.zspace_config import ZSpaceConfigStore
 
 load_dotenv(ROOT / ".env", override=False)
+
+
+def _positive_hours(value: str) -> float:
+    """``--hours`` 必须是正数：负数会让「空闲 >= 阈值」恒真，把所有任务都判成僵尸。"""
+    try:
+        hours = float(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(f"不是数字：{value!r}")
+    if hours <= 0:
+        raise argparse.ArgumentTypeError(f"必须大于 0，收到 {hours:g}")
+    return hours
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -62,9 +75,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p_prune = sub.add_parser("prune", help="找出并删除僵尸任务")
     p_prune.add_argument(
         "--hours",
-        type=float,
+        type=_positive_hours,
         default=DEFAULT_IDLE_HOURS,
-        help=f"多少小时没有写入算僵尸（默认 {DEFAULT_IDLE_HOURS:.0f}）",
+        help=f"多少小时没有写入算僵尸（默认 {DEFAULT_IDLE_HOURS:.0f}，必须 > 0）",
     )
     p_prune.add_argument(
         "--yes",
@@ -80,18 +93,40 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 
 def _download_root(args: argparse.Namespace, settings) -> Path:
-    root = args.download_root or getattr(settings, "local_download_path", None) or getattr(
-        settings, "zspace_download_path", None
+    """定位**本机可访问**的下载目录。
+
+    必须是本机真实存在的路径：如果拿 NAS 内部路径（``/sata11/...``）当根，
+    所有任务的目录都会「不存在」，``prune`` 会把还在下载的任务全部当成僵尸。
+    所以这里在目录不可用时直接报错退出，而不是退化成「全都不存在」。
+    """
+    candidates = [
+        args.download_root,
+        getattr(settings, "local_download_path", None),
+        getattr(settings, "zspace_download_path", None),
+    ]
+    tried = []
+    for raw in candidates:
+        if not raw:
+            continue
+        path = Path(raw)
+        tried.append(str(path))
+        if path.is_dir():
+            return path
+    raise SystemExit(
+        "找不到本机可访问的下载目录（--download-root / LOCAL_DOWNLOAD_PATH / "
+        "ZSPACE_DOWNLOAD_PATH 都不可用）：" + (", ".join(tried) or "未配置")
     )
-    if not root:
-        raise SystemExit("未配置下载目录：请设置 LOCAL_DOWNLOAD_PATH 或用 --download-root")
-    return Path(root)
 
 
 async def _client(settings) -> ZSpaceClient:
     store = ZSpaceConfigStore(settings)
-    if not store.get().is_configured():
-        raise SystemExit("极空间未配置：请在 .env 设置 ZSPACE_HOST / ZSPACE_USER / ZSPACE_PASSWORD")
+    cfg = store.get()
+    # 注意：不看 ``enabled`` —— CLI 是本地工具，只要 host/user/password 填了就该能用
+    # （``enabled`` 只控制画廊里的 NAS 集成按钮）。
+    if not (cfg.host and cfg.user and cfg.password):
+        raise SystemExit(
+            "极空间未配置：请在 .env 设置 ZSPACE_HOST / ZSPACE_USER / ZSPACE_PASSWORD"
+        )
     return ZSpaceClient(store.get)
 
 
@@ -147,8 +182,28 @@ async def cmd_prune(args: argparse.Namespace) -> int:
         print("\n这是预演；加 --yes 才会真正删除（只删任务，不删文件）")
         return 0
 
-    ok = fail = 0
+    # 分类和删除之间可能过了几秒：任务可能已经完成、或被重新续传。
+    # 删之前重新拉一次，凡是「已完成 / 完成量变了」的一律跳过。
+    try:
+        fresh_res = await client.list_downloads(all_tasks=True)
+    except ZSpaceError as e:
+        raise SystemExit(f"删除前复查失败，已中止：{e}")
+    fresh = {
+        str(t.get("id")): t
+        for t in (fresh_res.get("data") or {}).get("list") or []
+    }
+
+    ok = fail = skipped = 0
     for view, _ in zombies:
+        latest = fresh.get(view.id)
+        if latest is None:
+            skipped += 1
+            print(f"  - id={view.id} 已不在列表里（可能已被删除），跳过")
+            continue
+        if is_task_finished(latest) or task_changed(view.task, latest):
+            skipped += 1
+            print(f"  - id={view.id} 复查时有进展/已结束，跳过")
+            continue
         task_type = str(view.task.get("type") or "bt")
         try:
             r = await client.delete_task(view.id, task_type=task_type)
@@ -162,7 +217,7 @@ async def cmd_prune(args: argparse.Namespace) -> int:
         else:
             fail += 1
             print(f"  ✗ id={view.id} {view.name[:40]}: {r.get('code')} {r.get('msg')}")
-    print(f"\n删除成功 {ok}，失败 {fail}")
+    print(f"\n删除成功 {ok}，跳过 {skipped}，失败 {fail}")
     if ok:
         print("提示：任务已删，但下载目录里的半成品文件还在；需要时手动清理。")
     return 0 if fail == 0 else 1
