@@ -19,11 +19,16 @@ def split_text(text):
 
     JAVBus 的类别/演员是以 " / " 拼接的。旧实现只按空格切分，会把 " / "
     拆成独立的 "/" 条目，写进 NFO 后极空间展示类别时会拼出 ``///``。
-    这里按空白和 "/" 一起切分并过滤空串。
+    这里只把**两侧都有空白**的 "/" 当分隔符：`A/B` 这种标签内部的斜杠保留，
+    再按空白拆开剩余内容并过滤空串。
     """
     if not text:
         return []
-    return [item for item in re.split(r"[\s/]+", text) if item]
+    parts = re.split(r"(?<=\s)/(?=\s)", text)
+    tokens: list[str] = []
+    for part in parts:
+        tokens.extend(part.split())
+    return tokens
 
 
 def write_xml(nfo_filename: str | Path, content: dict):

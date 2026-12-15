@@ -31,6 +31,10 @@ def test_split_text_collapses_repeated_separators():
     assert split_text(" A  / / B ") == ["A", "B"]
 
 
+def test_split_text_keeps_slashes_inside_labels():
+    assert split_text("F/M / 中出 / A/B") == ["F/M", "中出", "A/B"]
+
+
 def test_split_text_empty_input():
     assert split_text("") == []
     assert split_text(None) == []

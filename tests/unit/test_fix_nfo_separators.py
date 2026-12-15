@@ -94,3 +94,27 @@ def test_fix_file_noop_on_clean_nfo(tmp_path):
     assert fix_file(p, apply=True, stats=stats) is False
     assert stats.changed == 0
     assert p.read_text(encoding="utf-8") == clean
+
+
+def test_fix_file_keeps_hardlink_alias_in_sync(tmp_path):
+    p = tmp_path / "movie.nfo"
+    p.write_text(BAD_NFO, encoding="utf-8")
+    alias = tmp_path / "alias.nfo"
+    try:
+        alias.hardlink_to(p)
+    except OSError:
+        return  # 文件系统不支持硬链接
+    stats = Stats()
+    assert fix_file(p, apply=True, stats=stats) is True
+    text = alias.read_text(encoding="utf-8")
+    assert "<genre>/</genre>" not in text
+    assert "<genre>美少女</genre>" in text
+
+
+def test_fix_file_invalid_utf8_records_error_and_continues(tmp_path):
+    bad = tmp_path / "bad.nfo"
+    bad.write_bytes(b"\xff\xfe<movie></movie>")
+    stats = Stats()
+    assert fix_file(bad, apply=True, stats=stats) is False
+    assert stats.changed == 0
+    assert len(stats.errors) == 1

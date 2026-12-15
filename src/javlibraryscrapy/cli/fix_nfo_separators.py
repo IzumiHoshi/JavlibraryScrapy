@@ -12,8 +12,9 @@
 把已经落盘的 NFO 里的这些 ``"/"`` 条目删掉（同时清理 ``<tag>`` 和名字为
 ``"/"`` 的 ``<actor>``）。
 
-默认 **dry-run**，只统计/打印计划；加 ``--apply`` 才真正改写文件。逐个文件
-原子替换，除被删掉的那些行外内容保持不变。
+默认 **dry-run**，只统计/打印计划；加 ``--apply`` 才真正改写文件。在原文件
+上就地改写（保留权限、ACL、符号链接和硬链接别名），写入前会校验源文件在读取
+之后没有被其它程序刷新；除被删掉的那些行外内容保持不变。
 
 用法：
     uv run python -m javlibraryscrapy.cli.fix_nfo_separators --library-root "Z:\\Private\\JAV"
@@ -53,6 +54,20 @@ class Stats:
     errors: List[str] = field(default_factory=list)
 
 
+_CONTROL_CHARS = frozenset([*range(0x20), *range(0x7F, 0xA0)])
+
+
+def _safe(text: str) -> str:
+    """把控制字符转义成可见的 \\xNN，防止文件名里的转义序列操作终端。"""
+    return "".join(
+        f"\\x{ord(ch):02x}" if ord(ch) in _CONTROL_CHARS else ch for ch in text
+    )
+
+
+def _signature(st: os.stat_result) -> tuple[int, int, int, int]:
+    return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def clean_nfo_text(text: str) -> tuple[str, int]:
     """删掉 NFO 文本里的 "/" genre/tag/actor 条目，返回 (新文本, 删除条目数)。"""
     new_text, actor_removed = _ACTOR_SEP_RE.subn("", text)
@@ -63,7 +78,7 @@ def clean_nfo_text(text: str) -> tuple[str, int]:
 def iter_nfo_files(root: Path, errors: Optional[List[str]] = None):
     """递归产出 root 下所有 *.nfo 文件。"""
     def _onerror(e: OSError) -> None:
-        msg = f"遍历失败：{getattr(e, 'filename', '?')}：{e}"
+        msg = _safe(f"遍历失败：{getattr(e, 'filename', '?')}：{e}")
         logger.warning(msg)
         if errors is not None:
             errors.append(msg)
@@ -77,38 +92,63 @@ def iter_nfo_files(root: Path, errors: Optional[List[str]] = None):
 
 def fix_file(path: Path, *, apply: bool, stats: Stats) -> bool:
     """处理单个 NFO；返回它是否有需要清理的 "/" 条目。"""
+    display = _safe(str(path))
     try:
         with path.open("r", encoding="utf-8", newline="") as f:
             text = f.read()
-    except OSError as e:
-        msg = f"{path}：读取失败：{e}"
+    except (OSError, UnicodeDecodeError) as e:
+        msg = _safe(f"{path}：读取失败：{e}")
         stats.errors.append(msg)
         logger.warning(msg)
         return False
     new_text, removed = clean_nfo_text(text)
     if removed == 0:
         return False
-    stats.changed += 1
-    stats.entries_removed += removed
     if not apply:
-        print(f"[计划] 清理 {removed} 个 '/' 条目：{path}")
+        stats.changed += 1
+        stats.entries_removed += removed
+        print(f"[计划] 清理 {removed} 个 '/' 条目：{display}")
         return True
-    tmp = path.with_name(path.name + ".tmp-fix")
+
     try:
-        with tmp.open("w", encoding="utf-8", newline="") as f:
-            f.write(new_text)
-        os.replace(tmp, path)
-    except OSError as e:
-        msg = f"{path}：写入失败：{e}"
+        # apply 时用 r+ 打开同一个句柄就地读写：保留原 inode，符号链接/
+        # 硬链接别名继续指向清理后的内容，权限和 ACL 也保持不变。
+        with path.open("r+", encoding="utf-8", newline="") as f:
+            st_handle = os.fstat(f.fileno())
+            current_text = f.read()
+            if current_text != text:
+                raise OSError("读取后源文件已被其它程序修改，跳过")
+            if (
+                _signature(os.fstat(f.fileno())) != _signature(st_handle)
+                or _signature(path.stat()) != _signature(st_handle)
+            ):
+                raise OSError("读取后源文件已被其它程序修改，跳过")
+            try:
+                f.seek(0)
+                f.write(new_text)
+                f.truncate()
+                f.flush()
+                os.fsync(f.fileno())
+            except OSError:
+                # 尽量把已读到的原文写回去，避免半个 NFO。
+                try:
+                    f.seek(0)
+                    f.write(text)
+                    f.truncate()
+                    f.flush()
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+                raise
+    except (OSError, UnicodeDecodeError) as e:
+        msg = _safe(f"{path}：处理失败：{e}")
         stats.errors.append(msg)
         logger.warning(msg)
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
         return False
-    logger.info(f"清理 {removed} 个 '/' 条目：{path}")
-    print(f"[清理] 删除 {removed} 个 '/' 条目：{path}")
+    stats.changed += 1
+    stats.entries_removed += removed
+    logger.info(f"清理 {removed} 个 '/' 条目：{display}")
+    print(f"[清理] 删除 {removed} 个 '/' 条目：{display}")
     return True
 
 
@@ -165,10 +205,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         logger.error("未指定 --library-root，且 .env 的 LIBRARY_ROOT 也未配置")
         return 1
     if not root.is_dir():
-        logger.error(f"library-root 不是目录：{root}")
+        logger.error(f"library-root 不是目录：{_safe(str(root))}")
         return 1
 
-    logger.info(f"扫描：{root}")
+    logger.info(f"扫描：{_safe(str(root))}")
     stats = Stats()
     checked = 0
     for path in iter_nfo_files(root, errors=stats.errors):
