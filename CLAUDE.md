@@ -65,6 +65,8 @@ uv run python -m javlibraryscrapy.cli.normalize_nfo --library-root "Z:\\Private\
 # 清理历史 NFO 里被误写成独立条目的 "/"（旧 split_text 把 "A / B" 拆出 "/"，极空间会显示成 "A /// B"）：
 uv run python -m javlibraryscrapy.cli.fix_nfo_separators --library-root "Z:\\Private\\JAV"          # dry-run
 uv run python -m javlibraryscrapy.cli.fix_nfo_separators --library-root "Z:\\Private\\JAV" --apply  # 真正清理
+# 一键登录极空间 NAS，更新画廊容器使用的 GHCR 镜像（拉取 + 重建容器 + 探活）：
+pwsh scripts/Update-NasGalleryImage.ps1 [-Image ghcr.io/izumihoshi/javlibraryscrapy:latest] [-Timeout 3600] [-SkipHealthCheck]
 
 # 端到端工作流：移动大视频 → 去除 "@" 前缀 → 抓取
 uv run python -m javlibraryscrapy.cli.workflow <download_path> <intermediate_path> <output_path> [--min-size 500] [--preview]

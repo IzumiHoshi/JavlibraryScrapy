@@ -118,6 +118,22 @@ pwsh scripts/Start-DockerGallery.ps1 -Action Down            # 停容器（卷�
 **容器里不可用的功能：**
 - `cli/move_videos.py` 的 robocopy 分支、`scripts/*.ps1`（除 Start-DockerGallery 外） → 继续在宿主机跑
 
+## Update-NasGalleryImage（更新极空间 NAS 画廊镜像）
+
+登录极空间 NAS，拉取 `ghcr.io/izumihoshi/javlibraryscrapy:latest` 并让 NAS
+重建画廊容器，最后探活 `/api/movies`。凭据读 `.env` 的 `ZSPACE_HOST /
+ZSPACE_USER / ZSPACE_PASSWORD / ZSPACE_DEVICE_ID`。
+
+```powershell
+pwsh scripts/Update-NasGalleryImage.ps1
+pwsh scripts/Update-NasGalleryImage.ps1 -Timeout 7200        # 下载慢时延长等待
+pwsh scripts/Update-NasGalleryImage.ps1 -Container javlibraryscrapy-gallery
+pwsh scripts/Update-NasGalleryImage.ps1 -SkipHealthCheck
+```
+
+底层等价命令：`uv run python -m javlibraryscrapy.cli.update_nas_image`。
+镜像较大时下载可能需要十几分钟；Ctrl+C 中断后 NAS 仍会继续下载，稍后重跑会等待该任务完成。
+
 ## export_mostwanted
 
 把 JAVLibrary「最想要」列表导出到本地库：每部影片一个文件夹，命名 `<CARID> <title>/`，内含：
