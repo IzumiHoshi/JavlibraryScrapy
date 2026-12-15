@@ -34,6 +34,11 @@ MAX_PAGES_PER_SECTION = 10
 # 每次翻页之间的短暂间隔（秒），避免连续请求被站点限速。
 PAGE_DELAY_SECONDS = 0.25
 
+# 单次请求超时 + 整次评论抓取总时限。评论页通常 1~6 秒能抓完；给单页
+# 20 秒、整体 90 秒，避免站点变慢时一个请求占住线程几分钟。
+REQUEST_TIMEOUT_SECONDS = 20
+MAX_FETCH_SECONDS = 90
+
 _MOVIE_ID_RE = re.compile(r"^[a-z0-9]{4,32}$", re.I)
 _SEARCH_URL = "vl_searchbyid.php"
 _REVIEWS_URL = "videoreviews.php"
@@ -65,8 +70,9 @@ _URL_RE = re.compile(
     rf"magnet:\?[{_URL_CHARS}]+"
     rf"|(?:https?|ftp|ed2k|thunder)://[{_URL_CHARS}]+"
     rf"|www\.[{_URL_CHARS}]+"
-    rf"|\b(?:[a-z0-9-]+\.)+(?:com|net|org|cc|to|me|tv|xyz|top|vip|club|link|"
-    rf"site|online|app|io|st|ru|jp|cn|info|co|biz|pro|pw|ws|xxx|sex|porn)"
+    # 裸域名不固定 TLD 白名单，否则 example.de 这类广告会漏掉；TLD 只要求
+    # 2~24 位字母，避免把 1080p.mp4 之类的文件名当成域名。
+    rf"|\b(?:[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?\.)+[a-z]{{2,24}}\b"
     rf"(?:/[{_URL_CHARS}]*)?"
     rf")",
     re.I,
@@ -496,14 +502,34 @@ def extract_movie_id_from_url(url: str) -> str:
 
 
 def extract_movie_id_from_html(html_content: str | Any) -> str:
-    """搜索结果不是直接重定向时，从标题链接 / 结果列表里找影片 id。"""
+    """从影片详情页的标题链接 / canonical 里找影片 id。"""
     selector = Selector(html_content) if isinstance(html_content, str) else html_content
     hrefs: List[str] = []
     hrefs.extend(str(h) for h in selector.css("#video_title a::attr(href)").getall())
-    hrefs.extend(str(h) for h in selector.css("div.video a::attr(href)").getall())
     hrefs.extend(str(h) for h in selector.css('link[rel="canonical"]::attr(href)').getall())
     for href in hrefs:
         movie_id = extract_movie_id_from_url(href)
+        if movie_id:
+            return movie_id
+    return ""
+
+
+def extract_movie_id_from_search_html(html_content: str | Any, code: str) -> str:
+    """从搜索结果页里找到「识别码与请求完全一致」的影片 id。
+
+    多结果搜索页不能直接取第一个 ``div.video``，否则可能返回另一部影片的
+    评论。这里逐个结果比对 ``div.id``，没有精确匹配就返回空串。
+    """
+    selector = Selector(html_content) if isinstance(html_content, str) else html_content
+    target = (code or "").strip().upper()
+    if not target:
+        return ""
+    for item in selector.css("div.video"):
+        result_code = _get_text(item, "div.id::text").strip().upper()
+        if result_code != target:
+            continue
+        href = item.css("a::attr(href)").get()
+        movie_id = extract_movie_id_from_url(str(href or ""))
         if movie_id:
             return movie_id
     return ""
@@ -553,8 +579,15 @@ def filter_and_sort_entries(
 # --------------------------------------------------------------------------- #
 
 
-def _fetch_page(session: Any, url: str) -> Any:
-    response = session.get(url)
+def _remaining_seconds(deadline: float) -> float:
+    return deadline - time.monotonic()
+
+
+def _fetch_page(session: Any, url: str, *, deadline: float) -> Any:
+    remaining = _remaining_seconds(deadline)
+    if remaining <= 1:
+        raise ReviewFetchError("JAVLibrary 抓取超过总时限")
+    response = session.get(url, timeout=min(REQUEST_TIMEOUT_SECONDS, remaining))
     status = getattr(response, "status_code", None)
     if status is not None and int(status) >= 400:
         raise ReviewFetchError(f"JAVLibrary 返回 HTTP {status}：{url}")
@@ -565,13 +598,29 @@ def _response_html(response: Any) -> str:
     return str(getattr(response, "text", "") or "")
 
 
-def _resolve_movie_id(session: Any, base_url: str, code: str) -> str:
+def _validate_section_page(html_content: str, kind: str) -> None:
+    """确认当前响应确实是影片评论/文章页，而不是验证、维护或封禁页。
+
+    这类页面通常 HTTP 200，但缺少 ``#video_reviews`` / ``#video_comments``
+    和 ``#video_title``，如果不校验会被当成「0 条评论」缓存 30 分钟。
+    """
+    selector = Selector(html_content)
+    marker = "#video_reviews" if kind == "review" else "#video_comments"
+    if not selector.css(marker) and not selector.css("#video_title"):
+        raise ReviewFetchError("JAVLibrary 返回了非评论页面（可能被验证/维护页拦截）")
+
+
+def _resolve_movie_id(session: Any, base_url: str, code: str, deadline: float) -> str:
     """通过 ``vl_searchbyid.php`` 找到影片 id；精确车牌通常会 302 到详情页。"""
-    response = _fetch_page(session, search_url(base_url, code))
+    response = _fetch_page(session, search_url(base_url, code), deadline=deadline)
     movie_id = extract_movie_id_from_url(str(getattr(response, "url", "") or ""))
     if movie_id:
         return movie_id
-    movie_id = extract_movie_id_from_html(response)
+    html = _response_html(response)
+    movie_id = extract_movie_id_from_html(html)
+    if movie_id:
+        return movie_id
+    movie_id = extract_movie_id_from_search_html(html, code)
     if movie_id:
         return movie_id
     raise MovieNotFoundError(f"JAVLibrary 上找不到车牌 {code} 的影片页")
@@ -583,16 +632,19 @@ def _fetch_section(
     movie_id: str,
     kind: str,
     max_pages: int,
+    deadline: float,
 ) -> Tuple[List[ReviewEntry], List[str], int, int, Dict[str, str]]:
     """抓取一类页面（评论或文章）。
 
     返回 ``(entries, errors, pages_fetched, pages_total, meta)``。第一页失败
-    会抛出异常；后续页失败保留已抓到的内容，并把错误记到 errors 里。
+    会抛出异常；后续页失败保留已抓到的内容，并把错误记到 errors 里。超过
+    整体 deadline 后停止翻页，避免慢站点把请求拖上几分钟。
     """
     url_builder = reviews_page_url if kind == "review" else comments_page_url
     first_url = url_builder(base_url, movie_id, 1)
-    first = _fetch_page(session, first_url)
+    first = _fetch_page(session, first_url, deadline=deadline)
     first_html = _response_html(first)
+    _validate_section_page(first_html, kind)
     meta = parse_movie_meta(first_html)
     total_pages = parse_page_count(first_html)
     target_pages = min(total_pages, max(1, max_pages))
@@ -601,11 +653,19 @@ def _fetch_section(
     pages_fetched = 1
 
     for page in range(2, target_pages + 1):
+        remaining = _remaining_seconds(deadline)
+        if remaining <= 1:
+            errors.append("抓取超过总时限，停止继续翻页")
+            break
         if PAGE_DELAY_SECONDS > 0:
-            time.sleep(PAGE_DELAY_SECONDS)
+            time.sleep(min(PAGE_DELAY_SECONDS, max(0.0, remaining - 1)))
         try:
-            response = _fetch_page(session, url_builder(base_url, movie_id, page))
-            entries.extend(parse_review_entries(_response_html(response), kind))
+            response = _fetch_page(
+                session, url_builder(base_url, movie_id, page), deadline=deadline
+            )
+            html = _response_html(response)
+            _validate_section_page(html, kind)
+            entries.extend(parse_review_entries(html, kind))
             pages_fetched += 1
         except Exception as exc:  # noqa: BLE001
             errors.append(f"第 {page} 页抓取失败：{exc}")
@@ -670,6 +730,7 @@ def fetch_movie_reviews(
     movie_title: str = "",
     proxy: Optional[str] = None,
     max_pages: int = MAX_PAGES_PER_SECTION,
+    max_total_seconds: float = MAX_FETCH_SECONDS,
 ) -> Dict[str, Any]:
     """抓取一部影片的全部评论/文章，过滤并按点赞排好序。
 
@@ -682,6 +743,7 @@ def fetch_movie_reviews(
     movie_id = (movie_id or "").strip().lower()
     if movie_id and not _MOVIE_ID_RE.fullmatch(movie_id):
         movie_id = ""
+    deadline = time.monotonic() + max(1.0, float(max_total_seconds))
 
     # 显式 trust_env=False：JAVLibrary 是否走代理只由 .env 的
     # PROXY_JAVLIBRARY_ENABLED 决定，不能被系统/终端里的 HTTP_PROXY、
@@ -691,10 +753,10 @@ def fetch_movie_reviews(
         impersonate="chrome",
         trust_env=False,
         proxy=proxy,
-        timeout=90,
+        timeout=REQUEST_TIMEOUT_SECONDS,
     ) as session:
         if not movie_id:
-            movie_id = _resolve_movie_id(session, base_url, code_norm)
+            movie_id = _resolve_movie_id(session, base_url, code_norm, deadline)
 
         errors: List[str] = []
         reviews: List[ReviewEntry] = []
@@ -702,13 +764,17 @@ def fetch_movie_reviews(
         pages: Dict[str, Dict[str, Any]] = {}
         meta_title = movie_title
         meta_code = ""
+        # 用「这一分区是否成功拿到页面」判断整体是否失败；不能看
+        # reviews/comments 是否非空，否则成功的空评论页会被当成失败。
+        section_ok = {"review": False, "comment": False}
 
         for kind in ("review", "comment"):
             try:
                 entries, errs, fetched, total, meta = _fetch_section(
-                    session, base_url, movie_id, kind, max_pages
+                    session, base_url, movie_id, kind, max_pages, deadline
                 )
                 errors.extend(errs)
+                section_ok[kind] = True
                 if kind == "review":
                     reviews = entries
                 else:
@@ -730,17 +796,9 @@ def fetch_movie_reviews(
                     "total": 0,
                     "truncated": False,
                 }
-                # 两个分区都失败才整体报错；只失败一个时返回另一类。
-                if kind == "comment" and not reviews and not comments:
-                    raise ReviewFetchError("；".join(errors)) from exc
-                if kind == "review" and not comments:
-                    # 评论页失败但文章页可能还能抓，继续循环；若文章页也失败，
-                    # 上面的 comment 分支会抛出整体错误。
-                    continue
 
-        if not reviews and not comments:
-            if errors:
-                raise ReviewFetchError("；".join(errors))
+        if not any(section_ok.values()):
+            raise ReviewFetchError("；".join(errors) or "JAVLibrary 评论抓取失败")
 
         if not meta_code:
             meta_code = code_norm

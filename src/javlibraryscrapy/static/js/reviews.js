@@ -1,10 +1,11 @@
 // reviews.js —— JAVLibrary 影片评论弹窗（wanted / library 页面共用）。
 //
 // 数据来自 GET /api/reviews/{carid}：服务端已合并「使用者评论 + 使用者文章」，
-// 过滤掉明显广告 / 纯链接评论，并按点赞数从高到低排序。前端只负责展示，
-// 所有用户内容都经过 esc() 转义后插入，避免评论正文里的 HTML 被执行。
+// 过滤掉明显广告 / 纯链接评论，并按点赞数从高到低排序。前端只负责展示；
+// 所有用户内容都通过 createElement / textContent 写入 DOM，不使用 innerHTML，
+// 避免评论正文里的 HTML 被执行。
 
-import { $, esc } from './utils.js';
+import { $ } from './utils.js';
 
 let initialized = false;
 let currentCode = '';
@@ -29,6 +30,34 @@ function typeLabel(kind) {
   return kind === 'review' ? '⭐ 评分评论' : '💬 讨论';
 }
 
+function makeElement(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = String(text);
+  return node;
+}
+
+function makeCount(prefix, count, suffix) {
+  const span = makeElement('span');
+  span.append(prefix, makeElement('b', '', count), suffix);
+  return span;
+}
+
+function makeSafeLink(url, text, className) {
+  let parsed;
+  try {
+    parsed = new URL(String(url), window.location.href);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  const a = makeElement('a', className, text);
+  a.href = parsed.href;
+  a.target = '_blank';
+  a.rel = 'noreferrer';
+  return a;
+}
+
 function filteredText(filtered) {
   const ads = (filtered && filtered.ads) | 0;
   const linkOnly = (filtered && filtered.link_only) | 0;
@@ -37,7 +66,10 @@ function filteredText(filtered) {
 }
 
 function renderSummary(data) {
-  const parts = [];
+  const summary = $('reviews-summary');
+  if (!summary) return;
+  summary.replaceChildren();
+
   const counts = data.counts || {};
   const filtered = filteredText(data.filtered);
   const rawTotal = data.raw_total | 0;
@@ -46,8 +78,8 @@ function renderSummary(data) {
   const commentsPage = pages.comments || null;
   const reviewsPage = pages.reviews || null;
 
-  parts.push('<span class="rv-pill">👍 按点赞数从高到低</span>');
-  parts.push(`<span>显示 <b>${total}</b> / ${rawTotal} 条</span>`);
+  summary.append(makeElement('span', 'rv-pill', '👍 按点赞数从高到低'));
+  summary.append(makeCount('显示 ', total, ` / ${rawTotal} 条`));
 
   if (filtered.total > 0) {
     const detail = [
@@ -55,15 +87,17 @@ function renderSummary(data) {
       `纯链接 ${filtered.linkOnly}`,
       filtered.empty ? `空评论 ${filtered.empty}` : '',
     ].filter(Boolean).join(' / ');
-    parts.push(
-      `<span title="${esc(detail)}">已过滤 <b>${filtered.total}</b> 条（广告/纯链接）</span>`
-    );
+    const filteredNode = makeCount('已过滤 ', filtered.total, ' 条（广告/纯链接）');
+    filteredNode.title = detail;
+    summary.append(filteredNode);
   }
 
   if ((counts.review | 0) + (counts.comment | 0) > 0) {
-    parts.push(
-      `<span class="rv-muted">评分评论 ${counts.review | 0} · 讨论 ${counts.comment | 0}</span>`
-    );
+    summary.append(makeElement(
+      'span',
+      'rv-muted',
+      `评分评论 ${counts.review | 0} · 讨论 ${counts.comment | 0}`
+    ));
   }
 
   const pageBits = [];
@@ -73,97 +107,104 @@ function renderSummary(data) {
   if (commentsPage && (commentsPage.total | 0) > 1) {
     pageBits.push(`文章 ${commentsPage.fetched | 0}/${commentsPage.total | 0} 页`);
   }
-  if (reviewsPage && reviewsPage.truncated || commentsPage && commentsPage.truncated) {
+  if ((reviewsPage && reviewsPage.truncated) || (commentsPage && commentsPage.truncated)) {
     pageBits.push('部分分页未抓取');
   }
   if (pageBits.length) {
-    parts.push(`<span class="rv-muted">${pageBits.join(' · ')}</span>`);
+    summary.append(makeElement('span', 'rv-muted', pageBits.join(' · ')));
   }
 
   if (data.fetched_at) {
-    parts.push(
-      `<span class="rv-muted">${data.cached ? '缓存' : '抓取'}于 ${esc(
-        String(data.fetched_at).replace('T', ' ')
-      )}</span>`
-    );
+    const when = String(data.fetched_at).replace('T', ' ');
+    summary.append(makeElement(
+      'span',
+      'rv-muted',
+      `${data.cached ? '缓存' : '抓取'}于 ${when}`
+    ));
   }
 
   const sources = data.source_urls || {};
-  if (sources.reviews) {
-    parts.push(
-      `<a class="rv-source" href="${esc(sources.reviews)}" target="_blank" rel="noreferrer">评论页 ↗</a>`
-    );
-  }
-  if (sources.comments) {
-    parts.push(
-      `<a class="rv-source" href="${esc(sources.comments)}" target="_blank" rel="noreferrer">文章页 ↗</a>`
-    );
-  }
+  const reviewsLink = sources.reviews
+    ? makeSafeLink(sources.reviews, '评论页 ↗', 'rv-source')
+    : null;
+  if (reviewsLink) summary.append(reviewsLink);
+  const commentsLink = sources.comments
+    ? makeSafeLink(sources.comments, '文章页 ↗', 'rv-source')
+    : null;
+  if (commentsLink) summary.append(commentsLink);
 
   if (Array.isArray(data.errors) && data.errors.length) {
-    parts.push(
-      `<span class="rv-warn" title="${esc(data.errors.join('；'))}">部分页面抓取失败</span>`
-    );
+    const warn = makeElement('span', 'rv-warn', '部分页面抓取失败');
+    warn.title = data.errors.join('；');
+    summary.append(warn);
   }
-
-  $('reviews-summary').innerHTML = parts.join('');
 }
 
 function renderItem(item) {
   const kind = item.kind === 'review' ? 'review' : 'comment';
-  const rating = item.rating == null
-    ? ''
-    : `<span>评分 ${Number(item.rating).toFixed(1)}/10</span>`;
-  const source = item.source_url
-    ? `<a href="${esc(item.source_url)}" target="_blank" rel="noreferrer">原帖 #${esc(item.id)} ↗</a>`
-    : '';
-  const authorTitle = item.author_posts
-    ? ` title="作者文章数：${esc(item.author_posts)}"`
-    : '';
-  return `
-    <article class="rv-item ${kind}">
-      <div class="rv-meta">
-        <span class="rv-type ${kind}">${typeLabel(kind)}</span>
-        <span class="rv-author"${authorTitle}>${esc(item.author || '匿名')}</span>
-        ${item.country ? `<span class="rv-country">🌐 ${esc(item.country)}</span>` : ''}
-        ${item.date ? `<span class="rv-date">${esc(item.date)}</span>` : ''}
-        <span class="rv-likes" title="点赞数">👍 ${item.likes | 0}</span>
-      </div>
-      <div class="rv-text">${esc(item.text)}</div>
-      <div class="rv-foot">
-        ${rating}
-        <span title="点踩数">👎 ${item.dislikes | 0}</span>
-        ${source}
-      </div>
-    </article>`;
+  const article = makeElement('article', `rv-item ${kind}`);
+  const meta = makeElement('div', 'rv-meta');
+
+  meta.append(makeElement('span', `rv-type ${kind}`, typeLabel(kind)));
+
+  const author = makeElement('span', 'rv-author', item.author || '匿名');
+  if (item.author_posts) author.title = `作者文章数：${item.author_posts}`;
+  meta.append(author);
+
+  if (item.country) meta.append(makeElement('span', 'rv-country', `🌐 ${item.country}`));
+  if (item.date) meta.append(makeElement('span', 'rv-date', item.date));
+
+  const likes = makeElement('span', 'rv-likes', `👍 ${item.likes | 0}`);
+  likes.title = '点赞数';
+  meta.append(likes);
+
+  const text = makeElement('div', 'rv-text', item.text || '');
+  const foot = makeElement('div', 'rv-foot');
+
+  if (item.rating != null) {
+    foot.append(makeElement('span', '', `评分 ${Number(item.rating).toFixed(1)}/10`));
+  }
+  const dislikes = makeElement('span', '', `👎 ${item.dislikes | 0}`);
+  dislikes.title = '点踩数';
+  foot.append(dislikes);
+
+  if (item.source_url) {
+    const source = makeSafeLink(item.source_url, `原帖 #${item.id} ↗`);
+    if (source) foot.append(source);
+  }
+
+  article.append(meta, text, foot);
+  return article;
 }
 
-function renderEmpty(data) {
+function emptyMessage(data) {
   const filtered = filteredText(data.filtered);
   if ((data.raw_total | 0) === 0) {
-    return '<div class="rv-empty">这部影片还没有评论。</div>';
+    return '这部影片还没有评论。';
   }
   if (filtered.total > 0) {
-    return `<div class="rv-empty">没有可显示的评论：已过滤 ${filtered.total} 条广告 / 纯链接评论。</div>`;
+    return `没有可显示的评论：已过滤 ${filtered.total} 条广告 / 纯链接评论。`;
   }
-  return '<div class="rv-empty">没有可显示的评论。</div>';
+  return '没有可显示的评论。';
 }
 
 function renderData(data) {
   const code = data.code || currentCode;
   const title = stripCodePrefix(data.movie_title || currentTitle, code);
-  $('reviews-subtitle').textContent = [
-    code,
-    title,
-  ].filter(Boolean).join(' · ');
+  const subtitle = $('reviews-subtitle');
+  if (subtitle) {
+    subtitle.textContent = [code, title].filter(Boolean).join(' · ');
+  }
   renderSummary(data);
+
   const list = $('reviews-list');
+  if (!list) return;
   const items = Array.isArray(data.items) ? data.items : [];
   if (!items.length) {
-    list.innerHTML = renderEmpty(data);
+    list.replaceChildren(makeElement('div', 'rv-empty', emptyMessage(data)));
     return;
   }
-  list.innerHTML = items.map(renderItem).join('');
+  list.replaceChildren(...items.map(renderItem));
 }
 
 async function loadReviews(code, refresh) {
@@ -171,6 +212,8 @@ async function loadReviews(code, refresh) {
   if (!modal) return;
   const list = $('reviews-list');
   const refreshBtn = $('reviews-refresh');
+  const summary = $('reviews-summary');
+  if (!list) return;
 
   if (currentController) {
     currentController.abort();
@@ -178,9 +221,9 @@ async function loadReviews(code, refresh) {
   const controller = new AbortController();
   currentController = controller;
 
-  refreshBtn.disabled = true;
-  $('reviews-summary').innerHTML = '<span class="rv-muted">正在抓取 JAVLibrary…</span>';
-  list.innerHTML = '<div class="rv-loading">⏳ 正在抓取评论 / 文章…</div>';
+  if (refreshBtn) refreshBtn.disabled = true;
+  if (summary) summary.replaceChildren(makeElement('span', 'rv-muted', '正在抓取 JAVLibrary…'));
+  list.replaceChildren(makeElement('div', 'rv-loading', '⏳ 正在抓取评论 / 文章…'));
 
   const qs = refresh ? '?refresh=true' : '';
   try {
@@ -197,10 +240,10 @@ async function loadReviews(code, refresh) {
     renderData(data);
   } catch (e) {
     if (e && (e.name === 'AbortError' || controller.signal.aborted)) return;
-    $('reviews-summary').innerHTML = '';
-    list.innerHTML = `<div class="rv-error">抓取失败：${esc(e.message || '未知错误')}</div>`;
+    if (summary) summary.replaceChildren();
+    list.replaceChildren(makeElement('div', 'rv-error', `抓取失败：${e.message || '未知错误'}`));
   } finally {
-    if (currentController === controller) {
+    if (currentController === controller && refreshBtn) {
       refreshBtn.disabled = false;
     }
   }
@@ -235,10 +278,12 @@ export function openReviews(code, title) {
   lastFocus = document.activeElement;
   currentCode = code;
   currentTitle = title || '';
-  $('reviews-subtitle').textContent = [
-    code,
-    stripCodePrefix(currentTitle, code),
-  ].filter(Boolean).join(' · ');
+  const subtitle = $('reviews-subtitle');
+  if (subtitle) {
+    subtitle.textContent = [code, stripCodePrefix(currentTitle, code)]
+      .filter(Boolean)
+      .join(' · ');
+  }
   modal.hidden = false;
   modal.classList.add('show');
   document.body.classList.add('reviews-open');

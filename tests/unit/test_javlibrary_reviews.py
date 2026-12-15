@@ -14,9 +14,11 @@ sys.path.insert(0, str(ROOT / "src"))
 from javlibraryscrapy.scraping import javlibrary_reviews as reviews_module  # noqa: E402
 from javlibraryscrapy.scraping.javlibrary_reviews import (  # noqa: E402
     ReviewEntry,
+    ReviewFetchError,
     clean_review_text,
     comments_page_url,
     extract_movie_id_from_html,
+    extract_movie_id_from_search_html,
     extract_movie_id_from_url,
     fetch_movie_reviews,
     filter_and_sort_entries,
@@ -29,6 +31,43 @@ from javlibraryscrapy.scraping.javlibrary_reviews import (  # noqa: E402
     reviews_page_url,
     search_url,
 )
+
+
+_VALID_SECTION_HTML = """
+<html><body>
+  <div id="video_title"><a href="/cn/javme3yq4u.html">MIDA-893 title</a></div>
+  <div id="video_reviews"></div>
+  <div id="video_comments"></div>
+</body></html>
+"""
+
+
+class _FakeResponse:
+    def __init__(self, text: str = "", *, status_code: int = 200, url: str = ""):
+        self.text = text
+        self.status_code = status_code
+        self.url = url
+
+
+class _FakeSession:
+    """按 URL 返回固定响应的 curl_cffi Session 替身。"""
+
+    def __init__(self, responder=None, **kwargs):
+        self._responder = responder
+        self.kwargs = kwargs
+        self.timeouts = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def get(self, url, *, timeout=None):
+        self.timeouts.append(timeout)
+        if self._responder is None:
+            raise AssertionError("FakeSession 缺少 responder")
+        return self._responder(url)
 
 
 def _review_table(
@@ -186,6 +225,8 @@ def test_clean_review_text_keeps_line_breaks_and_escaped_ampersand():
         "MIDA-893 1080P https://example.com/a.mp4",
         "MIDA-893 1080P 1.6G https://example.com/a.mp4",
         "中字无码LTX magnet:?xt=urn:btih:C94402A0F74CE41C1FC176E90ADA5F83F1B86175",
+        "example.de",
+        "spam.xyz/path",
     ],
 )
 def test_link_only_detection_drops_only_link_comments(raw):
@@ -324,6 +365,18 @@ def test_page_urls_are_built_from_mostwanted_base():
     )
 
 
+def _install_session(monkeypatch, responder):
+    sessions = []
+
+    def factory(**kwargs):
+        session = _FakeSession(responder, **kwargs)
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(reviews_module.curl_requests, "Session", factory)
+    return sessions
+
+
 def test_extract_movie_id_from_url_and_html():
     assert extract_movie_id_from_url("https://www.c99i.com/cn/javme3yq4u.html") == "javme3yq4u"
     assert extract_movie_id_from_url("https://www.c99i.com/cn/videoreviews.php?v=x") == ""
@@ -331,29 +384,25 @@ def test_extract_movie_id_from_url_and_html():
     assert extract_movie_id_from_html(page) == "javme3yq4u"
 
 
+def test_search_results_require_exact_code_match():
+    page = """
+    <div class="video" id="vid_javother001">
+      <a href="/cn/javother0001.html"><div class="id">OTHER-001</div></a>
+    </div>
+    <div class="video" id="vid_javme3yq4u">
+      <a href="/cn/javme3yq4u.html"><div class="id">MIDA-893</div></a>
+    </div>"""
+
+    # 不能直接取第一个 div.video，否则会拿错影片的评论。
+    assert extract_movie_id_from_search_html(page, "OTHER-001") == "javother0001"
+    assert extract_movie_id_from_search_html(page, "MIDA-893") == "javme3yq4u"
+    assert extract_movie_id_from_search_html(page, "NOPE-999") == ""
+    assert extract_movie_id_from_html(page) == ""
+
+
 def test_fetch_session_ignores_environment_proxy(monkeypatch):
     """JAVLibrary 是否走代理只看 .env；不能被 HTTP_PROXY/HTTPS_PROXY 带跑。"""
-    seen = {}
-
-    class FakeResponse:
-        status_code = 200
-        text = "<html></html>"
-        url = "https://www.c99i.com/cn/videoreviews.php"
-
-    class FakeSession:
-        def __init__(self, **kwargs):
-            seen.update(kwargs)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def get(self, url):
-            return FakeResponse()
-
-    monkeypatch.setattr(reviews_module.curl_requests, "Session", FakeSession)
+    sessions = _install_session(monkeypatch, lambda url: _FakeResponse(_VALID_SECTION_HTML, url=url))
 
     result = fetch_movie_reviews(
         "JUR-890",
@@ -362,7 +411,74 @@ def test_fetch_session_ignores_environment_proxy(monkeypatch):
         proxy="http://127.0.0.1:10808",
     )
 
-    assert seen["trust_env"] is False
-    assert seen["proxy"] == "http://127.0.0.1:10808"
-    assert seen["impersonate"] == "chrome"
+    session = sessions[0]
+    assert session.kwargs["trust_env"] is False
+    assert session.kwargs["proxy"] == "http://127.0.0.1:10808"
+    assert session.kwargs["impersonate"] == "chrome"
+    assert session.kwargs["timeout"] == reviews_module.REQUEST_TIMEOUT_SECONDS
+    assert all(t <= reviews_module.REQUEST_TIMEOUT_SECONDS for t in session.timeouts)
     assert result["total"] == 0
+
+
+def test_fetch_movie_reviews_resolves_movie_from_search_results(monkeypatch):
+    search_html = """
+    <div class="video">
+      <a href="/cn/javother0001.html"><div class="id">OTHER-001</div></a>
+    </div>
+    <div class="video">
+      <a href="/cn/javme3yq4u.html"><div class="id">MIDA-893</div></a>
+    </div>"""
+
+    def responder(url):
+        if "vl_searchbyid.php" in url:
+            return _FakeResponse(search_html, url=url)
+        return _FakeResponse(_VALID_SECTION_HTML, url=url)
+
+    _install_session(monkeypatch, responder)
+
+    result = fetch_movie_reviews(
+        "MIDA-893",
+        base_url="https://www.c99i.com/cn/vl_mostwanted.php",
+        movie_id=None,
+    )
+
+    assert result["movie_id"] == "javme3yq4u"
+    assert result["errors"] == []
+
+
+def test_fetch_movie_reviews_rejects_challenge_pages(monkeypatch):
+    _install_session(
+        monkeypatch,
+        lambda url: _FakeResponse(
+            "<html><title>Just a moment...</title><body>Checking your browser</body></html>",
+            url=url,
+        ),
+    )
+
+    with pytest.raises(ReviewFetchError, match="非评论页面"):
+        fetch_movie_reviews(
+            "MIDA-893",
+            base_url="https://www.c99i.com/cn/vl_mostwanted.php",
+            movie_id="javme3yq4u",
+        )
+
+
+def test_fetch_movie_reviews_keeps_partial_empty_section(monkeypatch):
+    def responder(url):
+        if "videoreviews.php" in url:
+            return _FakeResponse("blocked", status_code=403, url=url)
+        return _FakeResponse(_VALID_SECTION_HTML, url=url)
+
+    _install_session(monkeypatch, responder)
+
+    result = fetch_movie_reviews(
+        "MIDA-893",
+        base_url="https://www.c99i.com/cn/vl_mostwanted.php",
+        movie_id="javme3yq4u",
+    )
+
+    # 评论页失败，但文章页成功（0 条）时返回部分结果 + 错误，而不是抛异常。
+    assert result["total"] == 0
+    assert result["errors"]
+    assert result["pages"]["reviews"]["fetched"] == 0
+    assert result["pages"]["comments"]["fetched"] == 1
