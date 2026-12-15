@@ -202,6 +202,14 @@ def create_app(
     javbus_proxy = (
         settings.proxy if settings.proxy_javbus_enabled else None
     )
+
+    # JAVLibrary 影片评论（按需抓取 + 30 分钟内存缓存）
+    from javlibraryscrapy.server.services.reviews import ReviewsService
+    reviews_service = ReviewsService(
+        base_url=settings.javlibrary_url,
+        proxy=javlibrary_proxy,
+    )
+
     wanted = WantedService(
         data_path=wanted_data_path,
         javlibrary_url=settings.javlibrary_url,
@@ -252,6 +260,7 @@ def create_app(
     app.state.gallery = state
     app.state.settings = settings
     app.state.wanted = wanted
+    app.state.reviews_service = reviews_service
     app.state.sample_cache = sample_cache
     app.state.zspace_config_store = zspace_config_store
     app.state.library_backfill = library_backfill

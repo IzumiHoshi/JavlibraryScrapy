@@ -30,6 +30,7 @@
 | **JAVBus 爬虫** | 扫描视频目录 → 提取车牌 → 抓详情页元数据 → 生成 NFO + fanart/poster + 样品图 |
 | **JAVLibrary 爬虫** | 翻页抓取 `vl_mostwanted.php` → 导出 JSON / CSV |
 | **FastAPI 画廊** | Web UI 浏览影片库、勾选后一键抓磁力链接（HD+字幕 > HD > 标准 优先级） |
+| **JAVLibrary 评论** | 卡片按需抓取影片评论 / 文章，过滤明显广告和纯链接，按点赞数从高到低展示 |
 | **本地影片库** | 递归扫描 `LIBRARY_ROOT`，画廊页面对已下载影片打 badge |
 | **端到端工作流** | 下载目录 → 大小过滤 → 去 `@` 前缀 → 抓取 → 输出 NFO |
 | **PowerShell 工具** | Windows 后台启停画廊服务（PID + 日志），命名归一化 |
@@ -184,6 +185,7 @@ uv run python -m javlibraryscrapy.cli.gallery --open-browser
 
 - **`javbus.py`** — `JavbusSpider`：扫描视频目录，提取车牌，通过 `AsyncDynamicSession` 抓 JAVBus 详情页，下载封面 + 样品图，在 `<root>/<CARID> <title>/` 下生成 NFO + poster/fanart。`download_cover()` 使用 `requests` + `Referer` 头绕过图片 CDN 防盗链。
 - **`javlibrary.py`** — `JAVLibrarySpider`：抓取 `vl_mostwanted.php`，自动检测总页数（页间休眠 3 秒），输出 `output/javlibrary_movies.{json,csv}`。使用 `stealth_mode=True` + 90 秒超时应对 Cloudflare。
+- **`javlibrary_reviews.py`** — 抓取影片「使用者评论」+「使用者文章」，清洗 BBCode，过滤明显广告 / 纯链接 / 纯图片 / 空评论，并按点赞数降序返回。
 
 ### CLI 工具 (`src/javlibraryscrapy/cli/`)
 
@@ -206,12 +208,13 @@ uv run python -m javlibraryscrapy.library.scanner --root "Z:\JAV" --index output
 
 ### FastAPI 服务 (`src/javlibraryscrapy/server/`)
 
-重构后的画廊实现：`app.py`（`create_app()` 工厂 + `local_ip_address()`）+ `config.py`（pydantic-settings）+ `models.py` + `services/`（`jobs`、`jobs_runner`、`wanted`、`wanted_refresh`、`library`、`covers`）+ `routes/`（按资源拆分的 HTTP 层）。
+重构后的画廊实现：`app.py`（`create_app()` 工厂 + `local_ip_address()`）+ `config.py`（pydantic-settings）+ `models.py` + `services/`（`jobs`、`jobs_runner`、`wanted`、`wanted_refresh`、`library`、`covers`、`reviews`）+ `routes/`（按资源拆分的 HTTP 层）。
 
 关键行为：
 - 同一时刻只允许一个抓取任务（第二次提交返回 409）
 - 后台线程跑 `MagnetSpider(JavbusSpider)`，进度通过 `ScrapeJob` 状态机 + `JobLogHandler` 实时回传
-- 模板 `src/javlibraryscrapy/templates/gallery.html` 从磁盘读取，改完刷新即生效
+- `GET /api/reviews/{carid}` 抓取 JAVLibrary 评论 / 文章，过滤广告和纯链接后按点赞降序返回（30 分钟内存缓存，`?refresh=true` 强制刷新）
+- 模板 `src/javlibraryscrapy/static/index.html` 从磁盘读取，改完刷新即生效
 
 ### PowerShell 脚本 (`scripts/`)
 
