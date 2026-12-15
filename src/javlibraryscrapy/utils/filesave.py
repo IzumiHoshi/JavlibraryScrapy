@@ -15,9 +15,15 @@ def strip_text(text):
 
 
 def split_text(text):
-    if " " in text:
-        return [item.strip() for item in text.split(" ")]
-    return [text.strip()]
+    """把 `A / B / C` 或 `A B C` 拆成列表，同时丢弃分隔符本身。
+
+    JAVBus 的类别/演员是以 " / " 拼接的。旧实现只按空格切分，会把 " / "
+    拆成独立的 "/" 条目，写进 NFO 后极空间展示类别时会拼出 ``///``。
+    这里按空白和 "/" 一起切分并过滤空串。
+    """
+    if not text:
+        return []
+    return [item for item in re.split(r"[\s/]+", text) if item]
 
 
 def write_xml(nfo_filename: str | Path, content: dict):

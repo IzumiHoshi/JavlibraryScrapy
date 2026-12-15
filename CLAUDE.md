@@ -62,6 +62,9 @@ pwsh scripts/Sync-LibraryCoverNames.ps1 [-LibraryRoot "Z:\\JAV"] [-DryRun | -For
 uv run python -m javlibraryscrapy.cli.normalize_nfo --library-root "Z:\\Private\\JAV"          # dry-run
 uv run python -m javlibraryscrapy.cli.normalize_nfo --library-root "Z:\\Private\\JAV" --apply  # 真改名
 uv run python -m javlibraryscrapy.cli.normalize_nfo --library-root "Z:\\Private\\JAV" --apply --prune-legacy  # 改名 + 删掉「内容完全相同」的 movie.nfo 残留（内容不同的保留）
+# 清理历史 NFO 里被误写成独立条目的 "/"（旧 split_text 把 "A / B" 拆出 "/"，极空间会显示成 "A /// B"）：
+uv run python -m javlibraryscrapy.cli.fix_nfo_separators --library-root "Z:\\Private\\JAV"          # dry-run
+uv run python -m javlibraryscrapy.cli.fix_nfo_separators --library-root "Z:\\Private\\JAV" --apply  # 真正清理
 
 # 端到端工作流：移动大视频 → 去除 "@" 前缀 → 抓取
 uv run python -m javlibraryscrapy.cli.workflow <download_path> <intermediate_path> <output_path> [--min-size 500] [--preview]
