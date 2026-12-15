@@ -29,8 +29,9 @@ import logging
 import os
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, List, Optional
+from typing import Any, Iterator, List, Optional
 
 import httpx
 from dotenv import load_dotenv
@@ -48,6 +49,85 @@ PULL_TERMINAL = {PULL_COMPLETED, PULL_CANCELLED, PULL_ERROR}
 
 class UpdateError(RuntimeError):
     """更新流程中的可预期失败（直接打印给用户）。"""
+
+
+_CONTROL_CHARS = frozenset([*range(0x20), *range(0x7F, 0xA0)])
+
+
+def _safe_text(text: str) -> str:
+    """把控制字符转义成可见的 \\xNN，防止终端被镜像进度/错误文本操纵。"""
+    return "".join(
+        f"\\x{ord(ch):02x}" if ord(ch) in _CONTROL_CHARS else ch for ch in str(text)
+    )
+
+
+def _image_repo(image: str) -> str:
+    """去掉镜像 tag，只保留 repository（不含 @sha256:...）。"""
+    image = image.split("@", 1)[0]
+    slash = image.rfind("/")
+    colon = image.rfind(":")
+    return image[:colon] if colon > slash else image
+
+
+def _image_digest(image_item: dict, image: str) -> str:
+    """取本地镜像 item 里与镜像 repository 对应的不可变 digest。"""
+    repo = _image_repo(image)
+    for ref in image_item.get("RepoDigests") or []:
+        ref = str(ref)
+        if ref.startswith(repo + "@"):
+            return ref.split("@", 1)[1]
+    return ""
+
+
+@contextmanager
+def _update_lock() -> Iterator[None]:
+    """同一台机器上的脚本并发时串行化更新（基于文件锁，进程退出自动释放）。"""
+    lock_path = REPO_ROOT / "output" / ".update_nas_image.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+", encoding="utf-8")
+    locked = False
+    try:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write("x")
+            handle.flush()
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as e:
+                raise UpdateError("另一个更新脚本正在运行，请等它完成后重试") from e
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as e:
+                raise UpdateError("另一个更新脚本正在运行，请等它完成后重试") from e
+        locked = True
+        yield
+    finally:
+        try:
+            if locked:
+                if os.name == "nt":
+                    import msvcrt
+
+                    try:
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                else:
+                    import fcntl
+
+                    try:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+        finally:
+            handle.close()
 
 
 def _load_nas_env() -> str:
@@ -144,14 +224,14 @@ def _task_progress(task: dict) -> str:
         try:
             data = json.loads(raw)
         except (TypeError, ValueError):
-            return raw[:300]
+            return _safe_text(raw)[:300]
     else:
         data = raw
     if isinstance(data, dict):
         text = data.get("progress") or data.get("status") or data.get("error")
         if text:
-            return str(text)[:300]
-    return "" if raw is None else str(raw)[:300]
+            return _safe_text(str(text))[:300]
+    return "" if raw is None else _safe_text(str(raw))[:300]
 
 
 @dataclass
@@ -161,29 +241,37 @@ class DockerApi:
     nas: Any
     client: httpx.AsyncClient
     base: str
+    deadline: float
 
-    def _query(self) -> dict:
-        cookies = self.nas._cookies
-        return {
-            "token": cookies.get("token", ""),
-            "nasid": cookies.get("nas_id", ""),
-        }
+    async def _relogin(self) -> None:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise UpdateError("更新超时（--timeout 太小）")
+        try:
+            await asyncio.wait_for(self.nas.login(), timeout=remaining)
+        except TimeoutError as e:
+            raise UpdateError("重新登录 NAS 超时") from e
+        except (RuntimeError, httpx.HTTPError, OSError) as e:
+            raise UpdateError(f"重新登录 NAS 失败：{e}") from e
+        self.client.cookies.update(self.nas._cookies)
 
     async def _request(
         self,
         method: str,
         path: str,
         *,
-        params: Optional[dict] = None,
         json_body: Optional[dict] = None,
     ) -> dict:
         for attempt in range(2):
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise UpdateError("NAS API 请求超时（--timeout 太小）")
             try:
                 response = await self.client.request(
                     method,
                     f"{self.base}{path}",
-                    params={**(params or {}), **self._query()},
                     json=json_body,
+                    timeout=min(60.0, remaining),
                 )
                 body = response.json()
             except (httpx.HTTPError, ValueError) as e:
@@ -193,8 +281,7 @@ class DockerApi:
             code = str(body.get("code", ""))
             if code == "N001208" and attempt == 0:
                 print("  NAS 登录已过期，重新登录…", flush=True)
-                await self.nas.login()
-                self.client.cookies.update(self.nas._cookies)
+                await self._relogin()
                 continue
             if code not in ("200", "S000200"):
                 raise UpdateError(f"NAS API {path} 失败（code={code}）：{body.get('msg', '')}")
@@ -231,7 +318,7 @@ async def _wait_task(
     *,
     deadline: float,
     poll: float,
-) -> Optional[dict]:
+) -> dict:
     last_status: Optional[str] = None
     last_progress: Optional[str] = None
     last_print = 0.0
@@ -239,25 +326,53 @@ async def _wait_task(
         tasks = await api.pull_tasks()
         task = next((t for t in tasks if _task_id(t) == task_id), None)
         if task is None:
-            return None
-        status = str(task.get("status") or "")
+            raise UpdateError(
+                "镜像下载任务从列表中消失，无法确认是否成功；请到 NAS Docker 页面检查"
+            )
+        raw_status = str(task.get("status") or "")
+        status = _safe_text(raw_status)
         progress = _task_progress(task)
         now = time.monotonic()
-        if status != last_status or (
+        if raw_status != last_status or (
             progress != last_progress and now - last_print >= 30
         ):
             print(f"  镜像下载：{status or '（无状态）'}  {progress}".rstrip(), flush=True)
-            last_status = status
+            last_status = raw_status
             last_progress = progress
             last_print = now
-        if status in PULL_TERMINAL:
-            if status != PULL_COMPLETED:
-                detail = task.get("error") or progress or status
+        if raw_status in PULL_TERMINAL:
+            if raw_status != PULL_COMPLETED:
+                detail = _safe_text(str(task.get("error") or progress or status))
                 raise UpdateError(f"镜像拉取失败（{status}）：{detail}")
             return task
         if now >= deadline:
             raise UpdateError("等待镜像拉取超时（可用 --timeout 调大等待时间）")
         await asyncio.sleep(poll)
+
+
+async def _wait_existing_tasks(
+    api: DockerApi,
+    image: str,
+    *,
+    deadline: float,
+    poll: float,
+) -> List[dict]:
+    """等所有同镜像的已有下载任务结束，避免旧任务稍后把 :latest 改回旧版本。"""
+    while True:
+        tasks = await api.pull_tasks()
+        active = [
+            t
+            for t in tasks
+            if t.get("image_name") == image and _task_is_active(t)
+        ]
+        if not active:
+            return tasks
+        task = max(active, key=_task_id_key)
+        print(
+            f"发现已有镜像下载任务 {_safe_text(_task_id(task))}，等待它完成…",
+            flush=True,
+        )
+        await _wait_task(api, _task_id(task), deadline=deadline, poll=poll)
 
 
 async def _trigger_update(
@@ -268,7 +383,7 @@ async def _trigger_update(
     *,
     deadline: float,
     poll: float,
-) -> Optional[dict]:
+) -> dict:
     await api.update_image(image, container_names)
     search_deadline = min(deadline, time.monotonic() + 60)
     while time.monotonic() < search_deadline:
@@ -292,17 +407,23 @@ async def _trigger_update(
                 api, _task_id(task), deadline=deadline, poll=poll
             )
         await asyncio.sleep(poll)
-    return None
+    raise UpdateError(
+        "未发现新的镜像下载任务，无法确认更新是否开始；"
+        "请到 NAS 的 Docker 页面确认镜像状态"
+    )
 
 
 async def _wait_container(
     api: DockerApi,
     container_name: str,
     image: str,
+    expected_image: dict,
     *,
     deadline: float,
     poll: float,
 ) -> tuple[dict, dict]:
+    expected_id = expected_image.get("Id")
+    expected_digest = _image_digest(expected_image, image)
     last_line = None
     while True:
         containers = await api.containers()
@@ -311,13 +432,19 @@ async def _wait_container(
             (c for c in containers if _container_name(c) == container_name), None
         )
         local_image = _find_local_image(images, image)
-        if current is not None and local_image is not None:
+        if local_image is None:
+            raise UpdateError("latest 标签在更新期间消失，请重试")
+        if local_image.get("Id") != expected_id or (
+            expected_digest and _image_digest(local_image, image) != expected_digest
+        ):
+            raise UpdateError("latest 标签在更新期间被其它任务改写，请重试")
+        if current is not None:
             state = str(current.get("State") or "")
-            same = current.get("ImageID") == local_image.get("Id")
-            if state == "running" and same:
+            if state == "running" and current.get("ImageID") == expected_id:
                 return current, local_image
-            line = (
-                f"  容器：{state or '未知'}  ImageID={str(current.get('ImageID'))[:19]}  "
+            line = _safe_text(
+                f"  容器：{state or '未知'}  "
+                f"ImageID={str(current.get('ImageID'))[:19]}  "
                 f"latest={str(local_image.get('Id'))[:19]}"
             )
             if line != last_line:
@@ -341,9 +468,12 @@ async def _health_check(host: str, port: int, *, deadline: float, poll: float) -
     url = f"http://{host}:{port}/api/movies"
     async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
         last_error = ""
-        while time.monotonic() < deadline:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                response = await client.get(url)
+                response = await client.get(url, timeout=min(10.0, remaining))
                 if response.status_code == 200:
                     print(f"✓ 健康检查通过：{url}", flush=True)
                     return True
@@ -356,17 +486,36 @@ async def _health_check(host: str, port: int, *, deadline: float, poll: float) -
 
 
 async def _run(args: argparse.Namespace) -> int:
+    deadline = time.monotonic() + args.timeout
+    with _update_lock():
+        return await _run_locked(args, deadline)
+
+
+async def _run_locked(args: argparse.Namespace, deadline: float) -> int:
     host = _load_nas_env()
     from javlibraryscrapy.server.services.zspace_nas import NasClient  # noqa: PLC0415
 
     print(f"登录 NAS {host}:5055 …", flush=True)
     nas = NasClient()
     try:
-        await nas.login()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise UpdateError("更新超时（--timeout 太小）")
+        try:
+            await asyncio.wait_for(nas.login(), timeout=remaining)
+        except TimeoutError as e:
+            raise UpdateError("登录 NAS 超时") from e
+        except (RuntimeError, httpx.HTTPError, OSError) as e:
+            raise UpdateError(f"登录 NAS 失败：{e}") from e
         print("✓ 登录成功", flush=True)
         async with httpx.AsyncClient(timeout=60, trust_env=False) as http:
             http.cookies.update(nas._cookies)
-            api = DockerApi(nas=nas, client=http, base=os.environ["NAS_BASE"])
+            api = DockerApi(
+                nas=nas,
+                client=http,
+                base=os.environ["NAS_BASE"],
+                deadline=deadline,
+            )
             containers = await api.containers()
             target = _select_container(containers, args.container, args.image)
             container_name = _container_name(target)
@@ -383,24 +532,9 @@ async def _run(args: argparse.Namespace) -> int:
                     flush=True,
                 )
 
-            tasks = await api.pull_tasks()
-            active = [
-                t
-                for t in tasks
-                if t.get("image_name") == args.image and _task_is_active(t)
-            ]
-            deadline = time.monotonic() + args.timeout
-            if active:
-                task = max(active, key=_task_id_key)
-                print(
-                    f"发现已有镜像下载任务 {_task_id(task)}，等待它完成…",
-                    flush=True,
-                )
-                await _wait_task(
-                    api, _task_id(task), deadline=deadline, poll=args.poll
-                )
-                tasks = await api.pull_tasks()
-
+            tasks = await _wait_existing_tasks(
+                api, args.image, deadline=deadline, poll=args.poll
+            )
             before_ids = {
                 _task_id(t)
                 for t in tasks
@@ -415,49 +549,21 @@ async def _run(args: argparse.Namespace) -> int:
                 deadline=deadline,
                 poll=args.poll,
             )
-            if task is None:
-                current_containers = await api.containers()
-                current = next(
-                    (
-                        c
-                        for c in current_containers
-                        if _container_name(c) == container_name
-                    ),
-                    None,
-                )
-                current_images = await api.images()
-                local_image = _find_local_image(current_images, args.image)
-                if (
-                    current is not None
-                    and local_image is not None
-                    and current.get("State") == "running"
-                    and current.get("ImageID") == local_image.get("Id")
-                ):
-                    print("✓ NAS 未产生新的下载任务，容器已在使用最新本地镜像", flush=True)
-                else:
-                    raise UpdateError(
-                        "未发现新的镜像下载任务；请到 NAS 的 Docker 页面确认镜像状态"
-                    )
-            else:
-                print("✓ 镜像拉取完成", flush=True)
+            print(f"✓ 镜像拉取完成（任务 {_safe_text(_task_id(task))}）", flush=True)
 
+            images = await api.images()
+            expected_image = _find_local_image(images, args.image)
+            if expected_image is None:
+                raise UpdateError(f"NAS 上找不到镜像标签 {args.image}")
+            expected_digest = _image_digest(expected_image, args.image)
             current, local_image = await _wait_container(
                 api,
                 container_name,
                 args.image,
+                expected_image,
                 deadline=deadline,
                 poll=args.poll,
             )
-            print(
-                f"✓ 容器运行中，镜像 revision={_revision(local_image)[:10] or '未知'}",
-                flush=True,
-            )
-            old_id = target.get("ImageID")
-            new_id = current.get("ImageID")
-            if old_id == new_id:
-                print("✓ 画廊已是最新镜像（无需重建容器）", flush=True)
-            else:
-                print("✓ 画廊镜像已更新", flush=True)
 
             port = _detect_port(current, args.port)
             healthy = True
@@ -470,6 +576,30 @@ async def _run(args: argparse.Namespace) -> int:
                     deadline=min(deadline, time.monotonic() + 120),
                     poll=args.poll,
                 )
+
+            # 健康检查期间再来一个旧任务可能把 :latest 改写；最终确认标签没变。
+            final_images = await api.images()
+            final_image = _find_local_image(final_images, args.image)
+            if (
+                final_image is None
+                or final_image.get("Id") != local_image.get("Id")
+                or (
+                    expected_digest
+                    and _image_digest(final_image, args.image) != expected_digest
+                )
+            ):
+                raise UpdateError("latest 标签在更新结束前又被其它任务改写，请重试")
+
+            print(
+                f"✓ 容器运行中，镜像 revision={_revision(local_image)[:10] or '未知'}",
+                flush=True,
+            )
+            old_id = target.get("ImageID")
+            new_id = current.get("ImageID")
+            if old_id == new_id:
+                print("✓ 画廊已是最新镜像（镜像未变化）", flush=True)
+            else:
+                print("✓ 画廊镜像已更新", flush=True)
             print(f"画廊地址：http://{host}:{port}", flush=True)
             return 0 if healthy else 1
     finally:
@@ -542,6 +672,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     except KeyboardInterrupt:
         print("\n已中断（NAS 上的拉取任务仍在继续，可稍后重跑本脚本等待完成）", flush=True)
         return 130
+    except (RuntimeError, httpx.HTTPError, OSError, TimeoutError) as e:
+        print(f"✗ 更新失败：{type(e).__name__}: {e}", flush=True)
+        return 1
 
 
 if __name__ == "__main__":

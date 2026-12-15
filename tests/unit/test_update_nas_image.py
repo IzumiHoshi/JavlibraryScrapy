@@ -22,7 +22,9 @@ from javlibraryscrapy.cli.update_nas_image import (  # noqa: E402
     _container_name,
     _detect_port,
     _find_local_image,
+    _image_digest,
     _revision,
+    _safe_text,
     _select_container,
     _task_is_active,
     _task_progress,
@@ -86,18 +88,35 @@ def test_task_terminal_statuses():
 
 def test_task_progress_parses_json_and_falls_back():
     task = {"progress": '{"progress": "[===>] 1MB/2MB"}'}
-    assert "1MB/2MB" in _task_progress(task)
+    assert _task_progress(task) == "[===>] 1MB/2MB"
     assert _task_progress({"progress": "plain text"}) == "plain text"
     assert _task_progress({"progress": None}) == ""
+
+
+def test_task_progress_escapes_control_sequences():
+    assert _task_progress({"progress": "a\x1b[31mred"}) == "a\\x1b[31mred"
+    assert _safe_text("ok\nnext") == "ok\\x0anext"
+
+
+def test_image_digest_matches_repository():
+    item = {
+        "Id": "sha256:abc",
+        "RepoDigests": [
+            "ghcr.io/izumihoshi/javlibraryscrapy@sha256:deadbeef",
+            "other/repo@sha256:other",
+        ],
+    }
+    assert _image_digest(item, IMAGE) == "sha256:deadbeef"
+    assert _image_digest({}, IMAGE) == ""
 
 
 def test_detect_port_from_mapping_or_override():
     container = {
         "Ports": [
             {"PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"},
-            {"PrivatePort": 8000, "PublicPort": 8000, "Type": "tcp"},
+            {"PrivatePort": 8000, "PublicPort": 8123, "Type": "tcp"},
         ]
     }
-    assert _detect_port(container, None) == 8000
+    assert _detect_port(container, None) == 8123
     assert _detect_port(container, 9000) == 9000
     assert _detect_port({}, None) == 8000
