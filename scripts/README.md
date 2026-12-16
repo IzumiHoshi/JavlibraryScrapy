@@ -118,6 +118,31 @@ pwsh scripts/Start-DockerGallery.ps1 -Action Down            # 停容器（卷�
 **容器里不可用的功能：**
 - `cli/move_videos.py` 的 robocopy 分支、`scripts/*.ps1`（除 Start-DockerGallery 外） → 继续在宿主机跑
 
+## Update-NasGalleryImage（更新极空间 NAS 画廊镜像）
+
+登录极空间 NAS，拉取 `ghcr.io/izumihoshi/javlibraryscrapy:latest` 并让 NAS
+重建画廊容器，最后探活 `/api/movies`。凭据读 `.env` 的 `ZSPACE_HOST /
+ZSPACE_USER / ZSPACE_PASSWORD / ZSPACE_DEVICE_ID`；`ZSPACE_DEVICE_ID` 可留空
+（本机自动生成，首次可能需验证），填写时必须是 32 位十六进制。
+
+```powershell
+pwsh scripts/Update-NasGalleryImage.ps1
+pwsh scripts/Update-NasGalleryImage.ps1 -Image ghcr.io/izumihoshi/javlibraryscrapy:latest
+pwsh scripts/Update-NasGalleryImage.ps1 -Container javlibraryscrapy-gallery -Port 8000
+pwsh scripts/Update-NasGalleryImage.ps1 -Timeout 7200 -TaskWait 60   # 下载慢/任务出现慢时延长等待
+pwsh scripts/Update-NasGalleryImage.ps1 -SkipHealthCheck
+```
+
+参数：`-Image`（镜像标签）、`-Container`（容器名，默认自动查找）、`-Timeout`
+（总超时秒，默认 3600）、`-TaskWait`（触发后等待新下载任务出现，默认 30）、
+`-Port`（画廊端口，默认从容器映射推断）、`-SkipHealthCheck`。
+
+底层等价命令：`uv run python -m javlibraryscrapy.cli.update_nas_image`；
+Python 入口额外支持 `--poll`（轮询间隔秒，默认 5），其余参数与 PowerShell
+同名对应（`--image / --container / --timeout / --task-wait / --port /
+--skip-health-check`）。镜像较大时下载可能需要十几分钟；Ctrl+C 中断后 NAS
+仍会继续下载，稍后重跑会等待该任务完成。
+
 ## export_mostwanted
 
 把 JAVLibrary「最想要」列表导出到本地库：每部影片一个文件夹，命名 `<CARID> <title>/`，内含：

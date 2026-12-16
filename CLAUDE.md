@@ -65,6 +65,8 @@ uv run python -m javlibraryscrapy.cli.normalize_nfo --library-root "Z:\\Private\
 # 清理历史 NFO 里被误写成独立条目的 "/"（旧 split_text 把 "A / B" 拆出 "/"，极空间会显示成 "A /// B"）：
 uv run python -m javlibraryscrapy.cli.fix_nfo_separators --library-root "Z:\\Private\\JAV"          # dry-run
 uv run python -m javlibraryscrapy.cli.fix_nfo_separators --library-root "Z:\\Private\\JAV" --apply  # 真正清理
+# 一键登录极空间 NAS，更新画廊容器使用的 GHCR 镜像（拉取 + 重建容器 + 探活）：
+pwsh scripts/Update-NasGalleryImage.ps1 [-Image ghcr.io/izumihoshi/javlibraryscrapy:latest] [-Container javlibraryscrapy-gallery] [-Timeout 3600] [-TaskWait 30] [-Port 8000] [-SkipHealthCheck]
 
 # 端到端工作流：移动大视频 → 去除 "@" 前缀 → 抓取
 uv run python -m javlibraryscrapy.cli.workflow <download_path> <intermediate_path> <output_path> [--min-size 500] [--preview]
@@ -190,6 +192,7 @@ uv run python tests/integration/test_gallery_server_library.py # 离线跑画廊
 > `scripts/README.md` 引用的 `scripts/workflow.py` 不存在 —— 工作流位于 `src/javlibraryscrapy/cli/workflow.py`。`scripts/` 下只有 PowerShell 脚本：
 > - `Start-GalleryServer.ps1` —— FastAPI 画廊的后台启停 / 探活（PID + 端口双定位，日志写到 `output/.gallery_server.log`）。
 > - `Sync-LibraryCoverNames.ps1` —— 把本机 `<carid> <title>-poster.jpg` 等命名复制成 `library_scanner` 识别的标准名。
+> - `Update-NasGalleryImage.ps1` —— 一键登录极空间 NAS，拉取最新镜像、重建画廊容器并探活 `/api/movies`。
 > - `Move-VideoFiles.ps1` / `Rename-FilesByAtSymbol.ps1` —— 对应早期的 `src/javlibraryscrapy/cli/move_videos.py` / `src/javlibraryscrapy/cli/rename_at_symbol.py`，保留以备旧流程使用。
 
 ### `src/javlibraryscrapy/cli/workflow.py`（权威的端到端流水线）
