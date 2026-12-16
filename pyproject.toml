@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "cryptography>=43.0.0",   # 极空间 NAS RSA 登录加密（vendored zspace_nas/auth.py）
+    "curl-cffi>=0.11.0",      # JAVLibrary 评论抓取（trust_env=False 直连/显式代理）
     "fastapi>=0.115.0",
     "httpx>=0.27.0",          # 极空间 NAS async HTTP 客户端（vendored zspace_nas/client.py）
     "pillow>=11.2.1",

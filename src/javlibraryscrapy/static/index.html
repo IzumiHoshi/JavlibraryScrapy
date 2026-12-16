@@ -151,6 +151,23 @@
   <div class="glb-thumbs" id="glb-thumbs"></div>
 </div>
 
+<div id="reviews-modal" hidden role="dialog" aria-modal="true" aria-labelledby="reviews-title">
+  <div class="rv-dialog">
+    <div class="rv-head">
+      <div class="rv-heading">
+        <h2 id="reviews-title">影片评论</h2>
+        <div class="rv-subtitle" id="reviews-subtitle"></div>
+      </div>
+      <div class="rv-head-actions">
+        <button type="button" id="reviews-refresh" title="重新抓取 JAVLibrary 评论">↻ 重新抓取</button>
+        <button type="button" id="reviews-close" class="rv-close" title="关闭" aria-label="关闭">✕</button>
+      </div>
+    </div>
+    <div class="rv-summary" id="reviews-summary"></div>
+    <div class="rv-list" id="reviews-list" aria-live="polite"></div>
+  </div>
+</div>
+
 <!-- zspace 配置已迁到 .env：ZSPACE_ENABLED / ZSPACE_HOST / ZSPACE_USER / ZSPACE_PASSWORD -->
 <!-- / ZSPACE_DEVICE_ID / ZSPACE_DOWNLOAD_PATH。改完需重启服务。 -->
 

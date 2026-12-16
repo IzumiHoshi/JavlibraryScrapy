@@ -14,6 +14,7 @@ from . import (
     movies as _movies,
     pages as _pages,
     rescan as _rescan,
+    reviews as _reviews,
     scrape as _scrape,
     wanted as _wanted,
     zspace as _zspace,
@@ -36,4 +37,5 @@ def register_routes(app: FastAPI) -> None:
     _rescan.register(app)        # 先注册精确路径
     _library.register(app)       # 再注册 {carid} path-param
     _wanted.register(app)        # 精确路径 + {carid} 都在同一个文件里
+    _reviews.register(app)       # /api/reviews/{carid} — JAVLibrary 影片评论
     _zspace.register(app)        # /api/zspace/* — 极空间 NAS 集成

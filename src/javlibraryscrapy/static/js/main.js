@@ -9,6 +9,7 @@
 
 import { initWanted } from './wanted.js';
 import { initLibrary } from './library.js';
+import { initReviews } from './reviews.js';
 
 const PAGE = location.pathname === '/library' ? 'library' : 'wanted';
 document.body.classList.toggle('page-library', PAGE === 'library');
@@ -57,6 +58,9 @@ function bindNsfwToggle(btnId) {
 }
 bindNsfwToggle('btn-nsfw-w');
 bindNsfwToggle('btn-nsfw-l');
+
+// 评论弹窗在 wanted / library 两页共用，先于页面初始化绑定。
+initReviews();
 
 if (PAGE === 'library') {
   initLibrary();

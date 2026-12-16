@@ -22,6 +22,7 @@ import { $, esc, toast, copyText, download, cssEscape } from './utils.js';
 import { setupMonthPicker } from './month-picker.js';
 import { fetchLibraryEntry, showTooltip, hideTooltip, renderLocalTooltip } from './tooltip.js';
 import { openGalleryLb } from './lightbox.js';
+import { handleReviewsClick } from './reviews.js';
 
 export async function initWanted() {
   $('source').textContent = 'JAVLibrary + JavBus';
@@ -279,7 +280,10 @@ export async function initWanted() {
           <div class="name">${esc(displayTitle(m))}</div>
           ${m.release_date ? `<div class="meta-line"><span class="icon">📅 ${esc(m.release_date)}</span></div>` : ''}
           ${m.actors ? `<div class="meta-line"><span class="icon">👤 ${esc(m.actors.split(' / ').slice(0, 3).join(' · '))}</span></div>` : ''}
-          ${m.javbus_url ? `<div class="card-links"><a href="${esc(m.javbus_url)}" target="_blank" rel="noreferrer">JavBus ↗</a></div>` : ''}
+          <div class="card-links">
+            <button class="reviews-btn" type="button" data-code="${esc(m.code)}" data-title="${esc(displayTitle(m))}" title="查看 JAVLibrary 评论（按点赞排序，已过滤广告/纯链接）">💬 评论</button>
+            ${m.javbus_url ? `<a href="${esc(m.javbus_url)}" target="_blank" rel="noreferrer">JavBus ↗</a>` : ''}
+          </div>
           ${m.magnet ? `<div class="card-magnet"><button class="r-copy" data-magnet="${esc(m.magnet)}" title="复制磁力链接（wanted refresh 时一并保存，无需再点抓磁力）"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 15-4-4 6.75-6.77a7.59 7.59 0 0 1 11 11L13 22l-4-4 6.39-6.36a2.14 2.14 0 0 0-3-3L6 15"/><path d="m5 8 4 4"/><path d="m12 15 4 4"/></svg>复制</button><button class="r-nas" data-code="${esc(m.code)}" data-magnet="${esc(m.magnet)}" title="直接推送到极空间 NAS（使用 .env 中的 ZSPACE_DOWNLOAD_PATH）"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>NAS</button></div>` : ''}
         </div>
       </div>`;
@@ -628,6 +632,8 @@ export async function initWanted() {
   $('grid').addEventListener('click', (e) => {
     if (e.target.closest('a')) return;
     if (e.target.closest('.local-badge')) return;  // badge自己处理
+    // 点击评论按钮 → 弹窗看 JAVLibrary 评论（不触发卡片选中）
+    if (handleReviewsClick(e)) return;
     // 点击卡片里的「复制」按钮 → 复制磁力链接，不触发卡片选中
     const copyBtn = e.target.closest('.r-copy');
     if (copyBtn) {

@@ -14,6 +14,7 @@
 import { $, esc, fmtBytes, toast } from './utils.js';
 import { setupMonthPicker } from './month-picker.js';
 import { openGalleryLb } from './lightbox.js';
+import { handleReviewsClick } from './reviews.js';
 
 export async function initLibrary() {
   $('toolbar-library').style.display = 'flex';
@@ -129,6 +130,9 @@ export async function initLibrary() {
           </div>
           ${m.release_date ? `<div class="meta-line"><span class="icon">📅 ${esc(m.release_date)}</span></div>` : ''}
           <div class="meta-line"><span class="icon">👤</span> ${actorsHtml}</div>
+          <div class="card-links">
+            <button class="reviews-btn" type="button" data-code="${esc(m.carid)}" data-title="${esc(m.title || '')}" title="查看 JAVLibrary 评论（按点赞排序，已过滤广告/纯链接）">💬 评论</button>
+          </div>
           <div class="folder" title="${esc(m.folder)}">${esc(m.folder)}</div>
         </div>
       </div>`;
@@ -422,6 +426,8 @@ export async function initLibrary() {
   /* ---------- 点击处理：补齐按钮 > 灯箱（卡片其他位置不再触发打开文件夹） ---------- */
   // 注：旧的 .rescan-btn 单部刷新按钮已被 .backfill-btn 取代（保留一切已有文件）。
   $('grid').addEventListener('click', async (e) => {
+    // 0) 评论按钮（wanted / library 共用同一个弹窗）
+    if (handleReviewsClick(e)) return;
     // 1) 单部补齐按钮
     const bbtn = e.target.closest('.backfill-btn');
     if (bbtn) {
