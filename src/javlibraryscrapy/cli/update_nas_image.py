@@ -27,6 +27,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import time
 from contextlib import contextmanager
@@ -40,6 +41,8 @@ from javlibraryscrapy._paths import REPO_ROOT
 
 DEFAULT_IMAGE = "ghcr.io/izumihoshi/javlibraryscrapy:latest"
 DEFAULT_PORT = 8000
+DEFAULT_TASK_WAIT = 30.0
+_DEVICE_ID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 
 PULL_COMPLETED = "===Pull Completed==="
 PULL_CANCELLED = "===Pull Cancelled==="
@@ -77,6 +80,14 @@ def _image_digest(image_item: dict, image: str) -> str:
         if ref.startswith(repo + "@"):
             return ref.split("@", 1)[1]
     return ""
+
+
+def _image_matches(expected: dict, actual: Optional[dict], image: str) -> bool:
+    """actual 是否是 expected 那个镜像（Id 相同，且 digest 未变）。"""
+    if actual is None or actual.get("Id") != expected.get("Id"):
+        return False
+    expected_digest = _image_digest(expected, image)
+    return not expected_digest or _image_digest(actual, image) == expected_digest
 
 
 @contextmanager
@@ -130,6 +141,34 @@ def _update_lock() -> Iterator[None]:
             handle.close()
 
 
+def _normalize_device_id(value: str) -> str:
+    """校验可选的 ZSPACE_DEVICE_ID；留空允许 vendored 客户端自动生成。
+
+    ``dotenv`` 对 ``ZSPACE_DEVICE_ID=   # 注释`` 这种「空值 + 注释」会把注释
+    当成值，所以先按 ``#`` 截断，避免把说明文字误判成设备 ID。
+    """
+    device_id = (value or "").split("#", 1)[0].strip()
+    if device_id and not _DEVICE_ID_RE.fullmatch(device_id):
+        raise UpdateError(
+            f"ZSPACE_DEVICE_ID 格式不正确（应为 32 位十六进制，当前 {len(device_id)} 位）；"
+            "请填 .env 的 ZSPACE_DEVICE_ID，或删除该项让本机自动生成（首次可能需验证）"
+        )
+    return device_id
+
+
+def _login_error_message(exc: Exception) -> str:
+    """把 vendored 客户端里的 NAS_* 变量名换成脚本实际使用的 ZSPACE_*。"""
+    text = str(exc)
+    for source, target in (
+        ("NAS_DEVICE_ID", "ZSPACE_DEVICE_ID"),
+        ("NAS_USER", "ZSPACE_USER"),
+        ("NAS_PASSWORD", "ZSPACE_PASSWORD"),
+        ("NAS_HOST", "ZSPACE_HOST"),
+    ):
+        text = text.replace(source, target)
+    return text
+
+
 def _load_nas_env() -> str:
     """加载 .env 并把 ZSPACE_* 映射成 vendored NasClient 读取的 NAS_*。
 
@@ -140,7 +179,7 @@ def _load_nas_env() -> str:
     host = (os.getenv("ZSPACE_HOST") or "").strip()
     user = (os.getenv("ZSPACE_USER") or "").strip()
     password = os.getenv("ZSPACE_PASSWORD") or ""
-    device_id = (os.getenv("ZSPACE_DEVICE_ID") or "").strip()
+    device_id = _normalize_device_id(os.getenv("ZSPACE_DEVICE_ID") or "")
     missing = [
         name
         for name, value in (
@@ -154,6 +193,12 @@ def _load_nas_env() -> str:
         raise UpdateError(
             "缺少 .env 配置：" + ", ".join(missing)
             + "（需要先配置极空间登录信息）"
+        )
+    if not device_id:
+        print(
+            "提示：ZSPACE_DEVICE_ID 为空，将使用本机自动生成的设备 ID；"
+            "首次可能需要短信/扫码验证。",
+            flush=True,
         )
     os.environ["NAS_HOST"] = host
     os.environ["NAS_USER"] = user
@@ -252,7 +297,7 @@ class DockerApi:
         except TimeoutError as e:
             raise UpdateError("重新登录 NAS 超时") from e
         except (RuntimeError, httpx.HTTPError, OSError) as e:
-            raise UpdateError(f"重新登录 NAS 失败：{e}") from e
+            raise UpdateError(f"重新登录 NAS 失败：{_login_error_message(e)}") from e
         self.client.cookies.update(self.nas._cookies)
 
     async def _request(
@@ -381,11 +426,12 @@ async def _trigger_update(
     container_names: List[str],
     before_ids: set[str],
     *,
+    task_wait: float,
     deadline: float,
     poll: float,
 ) -> dict:
     await api.update_image(image, container_names)
-    search_deadline = min(deadline, time.monotonic() + 60)
+    search_deadline = min(deadline, time.monotonic() + task_wait)
     while time.monotonic() < search_deadline:
         tasks = await api.pull_tasks()
         candidates = [
@@ -398,18 +444,11 @@ async def _trigger_update(
             return await _wait_task(
                 api, _task_id(task), deadline=deadline, poll=poll
             )
-        active = [
-            t for t in tasks if t.get("image_name") == image and _task_is_active(t)
-        ]
-        if active:
-            task = max(active, key=_task_id_key)
-            return await _wait_task(
-                api, _task_id(task), deadline=deadline, poll=poll
-            )
         await asyncio.sleep(poll)
     raise UpdateError(
-        "未发现新的镜像下载任务，无法确认更新是否开始；"
-        "请到 NAS 的 Docker 页面确认镜像状态"
+        f"等待 {task_wait:g} 秒没有发现本次触发的新镜像下载任务（{image}）。"
+        "如果镜像本来已是最新，NAS 可能无需拉取；但脚本无法确认远端是否还有更新。"
+        "请到 NAS Docker 页面的镜像/任务列表确认，或用 --task-wait 调大等待时间后重试"
     )
 
 
@@ -423,7 +462,6 @@ async def _wait_container(
     poll: float,
 ) -> tuple[dict, dict]:
     expected_id = expected_image.get("Id")
-    expected_digest = _image_digest(expected_image, image)
     last_line = None
     while True:
         containers = await api.containers()
@@ -434,9 +472,7 @@ async def _wait_container(
         local_image = _find_local_image(images, image)
         if local_image is None:
             raise UpdateError("latest 标签在更新期间消失，请重试")
-        if local_image.get("Id") != expected_id or (
-            expected_digest and _image_digest(local_image, image) != expected_digest
-        ):
+        if not _image_matches(expected_image, local_image, image):
             raise UpdateError("latest 标签在更新期间被其它任务改写，请重试")
         if current is not None:
             state = str(current.get("State") or "")
@@ -459,7 +495,7 @@ def _detect_port(container: dict, override: Optional[int]) -> int:
     if override:
         return override
     for port in container.get("Ports") or []:
-        if port.get("PrivatePort") == 8000 and port.get("PublicPort"):
+        if port.get("PrivatePort") == DEFAULT_PORT and port.get("PublicPort"):
             return int(port["PublicPort"])
     return DEFAULT_PORT
 
@@ -506,7 +542,7 @@ async def _run_locked(args: argparse.Namespace, deadline: float) -> int:
         except TimeoutError as e:
             raise UpdateError("登录 NAS 超时") from e
         except (RuntimeError, httpx.HTTPError, OSError) as e:
-            raise UpdateError(f"登录 NAS 失败：{e}") from e
+            raise UpdateError(f"登录 NAS 失败：{_login_error_message(e)}") from e
         print("✓ 登录成功", flush=True)
         async with httpx.AsyncClient(timeout=60, trust_env=False) as http:
             http.cookies.update(nas._cookies)
@@ -546,6 +582,7 @@ async def _run_locked(args: argparse.Namespace, deadline: float) -> int:
                 args.image,
                 [container_name],
                 before_ids,
+                task_wait=args.task_wait,
                 deadline=deadline,
                 poll=args.poll,
             )
@@ -555,7 +592,6 @@ async def _run_locked(args: argparse.Namespace, deadline: float) -> int:
             expected_image = _find_local_image(images, args.image)
             if expected_image is None:
                 raise UpdateError(f"NAS 上找不到镜像标签 {args.image}")
-            expected_digest = _image_digest(expected_image, args.image)
             current, local_image = await _wait_container(
                 api,
                 container_name,
@@ -580,14 +616,7 @@ async def _run_locked(args: argparse.Namespace, deadline: float) -> int:
             # 健康检查期间再来一个旧任务可能把 :latest 改写；最终确认标签没变。
             final_images = await api.images()
             final_image = _find_local_image(final_images, args.image)
-            if (
-                final_image is None
-                or final_image.get("Id") != local_image.get("Id")
-                or (
-                    expected_digest
-                    and _image_digest(final_image, args.image) != expected_digest
-                )
-            ):
+            if not _image_matches(local_image, final_image, args.image):
                 raise UpdateError("latest 标签在更新结束前又被其它任务改写，请重试")
 
             print(
@@ -627,6 +656,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="总等待超时秒数（默认 3600；镜像较大时可能需要十几分钟）",
     )
     parser.add_argument(
+        "--task-wait",
+        type=float,
+        default=DEFAULT_TASK_WAIT,
+        help=f"触发更新后等待新下载任务出现的秒数（默认 {DEFAULT_TASK_WAIT:g}）",
+    )
+    parser.add_argument(
         "--poll",
         type=float,
         default=5.0,
@@ -660,6 +695,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.timeout <= 0:
         print("✗ --timeout 必须大于 0", flush=True)
+        return 2
+    if args.task_wait <= 0:
+        print("✗ --task-wait 必须大于 0", flush=True)
         return 2
     if args.poll <= 0:
         print("✗ --poll 必须大于 0", flush=True)

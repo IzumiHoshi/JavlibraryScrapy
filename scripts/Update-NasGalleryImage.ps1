@@ -22,6 +22,9 @@
 .PARAMETER Timeout
     总等待超时秒数，默认 3600。
 
+.PARAMETER TaskWait
+    触发更新后等待 NAS 创建新下载任务的秒数，默认 30。
+
 .PARAMETER Port
     画廊在 NAS 上的端口；默认从容器端口映射推断，回退 8000。
 
@@ -52,6 +55,9 @@ param(
     [int]$Timeout = 3600,
 
     [Parameter(Mandatory = $false)]
+    [double]$TaskWait = 30,
+
+    [Parameter(Mandatory = $false)]
     [int]$Port = 0,
 
     [Parameter(Mandatory = $false)]
@@ -64,7 +70,8 @@ $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $pyArgs = @(
     '-m', 'javlibraryscrapy.cli.update_nas_image',
     '--image', $Image,
-    '--timeout', "$Timeout"
+    '--timeout', "$Timeout",
+    '--task-wait', "$TaskWait"
 )
 if ($Container) {
     $pyArgs += @('--container', $Container)
