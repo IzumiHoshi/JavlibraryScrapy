@@ -13,31 +13,23 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from typing import Any, Dict
 
 from fastapi import FastAPI, HTTPException, Query, Request
 
-from ..services.library import CARID_RE, normalize_carid
+from ..services.library import CARID_RE, normalize_extended_carid
 from ...scraping.javlibrary_reviews import MovieNotFoundError, ReviewFetchError
 
 logger = logging.getLogger("gallery.reviews_routes")
-
-# 标准车牌 normalize_carid 会处理；带子版本 / 多段的车牌（ABF-340-C、
-# FC2-PPV-1234567）走这个兜底规则，避免被 400 拒绝。
-_REVIEW_CODE_RE = re.compile(r"^[A-Z0-9]+(?:-[A-Z0-9]+)+$")
 
 
 def _normalize_review_code(carid: str) -> str:
     carid_norm = carid.strip().upper()
     if not CARID_RE.fullmatch(carid_norm):
         raise HTTPException(status_code=400, detail="非法的车牌")
-    code = normalize_carid(carid_norm)
+    code = normalize_extended_carid(carid_norm)
     if code:
         return code
-    candidate = carid_norm.replace("_", "-")
-    if _REVIEW_CODE_RE.fullmatch(candidate):
-        return candidate
     raise HTTPException(
         status_code=400,
         detail=f"非法的车牌：{carid!r}（应为 字母-数字 格式，如 IPZZ-907）",

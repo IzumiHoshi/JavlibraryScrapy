@@ -227,6 +227,9 @@ def test_clean_review_text_keeps_line_breaks_and_escaped_ampersand():
         "中字无码LTX magnet:?xt=urn:btih:C94402A0F74CE41C1FC176E90ADA5F83F1B86175",
         "example.de",
         "spam.xyz/path",
+        "Enjoy: https://example.com/a.mp4",
+        "Here is the file: https://example.com/a.mp4",
+        "下载地址：https://example.com/a （建议用迅雷）",
     ],
 )
 def test_link_only_detection_drops_only_link_comments(raw):
@@ -241,6 +244,7 @@ def test_link_only_detection_drops_only_link_comments(raw):
         "好片，演技在线",
         "magnet:?xt=urn:btih:abcdef 已下载，画质不错",
         "MIDA-893 is a great movie, highly recommended https://example.com/review",
+        "I really enjoy this movie, recommended https://example.com/review",
     ],
 )
 def test_link_only_detection_keeps_comments_with_real_text(raw):

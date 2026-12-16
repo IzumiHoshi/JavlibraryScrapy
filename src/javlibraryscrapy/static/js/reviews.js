@@ -249,6 +249,19 @@ async function loadReviews(code, refresh) {
   }
 }
 
+// wanted / library 卡片共用：命中评论按钮时打开弹窗并吞掉事件。
+export function handleReviewsClick(e) {
+  const target = e.target instanceof Element ? e.target : e.target?.parentElement;
+  const reviewsBtn = target?.closest('.reviews-btn');
+  if (!reviewsBtn) return false;
+  e.stopPropagation();
+  e.preventDefault();
+  const card = reviewsBtn.closest('.card');
+  const title = reviewsBtn.dataset.title || card?.querySelector('.name')?.textContent || '';
+  openReviews(reviewsBtn.dataset.code || card?.dataset.code || '', title);
+  return true;
+}
+
 export function initReviews() {
   if (initialized) return;
   const modal = $('reviews-modal');

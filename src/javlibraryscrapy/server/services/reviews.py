@@ -140,7 +140,3 @@ class ReviewsService:
         while len(self._cache) > MAX_CACHE_ENTRIES:
             oldest = next(iter(self._cache))
             self._cache.pop(oldest, None)
-
-    def clear(self) -> None:
-        with self._lock:
-            self._cache.clear()

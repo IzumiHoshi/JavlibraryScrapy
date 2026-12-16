@@ -22,7 +22,7 @@ import { $, esc, toast, copyText, download, cssEscape } from './utils.js';
 import { setupMonthPicker } from './month-picker.js';
 import { fetchLibraryEntry, showTooltip, hideTooltip, renderLocalTooltip } from './tooltip.js';
 import { openGalleryLb } from './lightbox.js';
-import { openReviews } from './reviews.js';
+import { handleReviewsClick } from './reviews.js';
 
 export async function initWanted() {
   $('source').textContent = 'JAVLibrary + JavBus';
@@ -633,15 +633,7 @@ export async function initWanted() {
     if (e.target.closest('a')) return;
     if (e.target.closest('.local-badge')) return;  // badge自己处理
     // 点击评论按钮 → 弹窗看 JAVLibrary 评论（不触发卡片选中）
-    const reviewsBtn = e.target.closest('.reviews-btn');
-    if (reviewsBtn) {
-      e.stopPropagation();
-      e.preventDefault();
-      const card = reviewsBtn.closest('.card');
-      const title = reviewsBtn.dataset.title || card?.querySelector('.name')?.textContent || '';
-      openReviews(reviewsBtn.dataset.code || card?.dataset.code || '', title);
-      return;
-    }
+    if (handleReviewsClick(e)) return;
     // 点击卡片里的「复制」按钮 → 复制磁力链接，不触发卡片选中
     const copyBtn = e.target.closest('.r-copy');
     if (copyBtn) {

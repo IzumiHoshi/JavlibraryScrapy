@@ -35,6 +35,8 @@ logger = logging.getLogger("gallery.library")
 # - STRICT_CARID_RE：严格版，要求标准的 JAV 格式 "字母-数字"（如 IPZZ-907）
 CARID_RE = re.compile(r"[A-Z0-9_-]{2,32}")
 STRICT_CARID_RE = re.compile(r"^[A-Z]+[-_][0-9]+$")
+# 多段 / 子版本车牌（ABF-340-C、FC2-PPV-1234567）用于评论等功能按车牌查询。
+MULTIPART_CARID_RE = re.compile(r"^[A-Z0-9]+(?:-[A-Z0-9]+)+$")
 MAX_CODES_PER_JOB = 300
 
 
@@ -72,6 +74,19 @@ def normalize_carid(code: str) -> Optional[str]:
         return None  # 不可能，但防御一下
     candidate = s[:i] + "-" + s[i:]
     return candidate if STRICT_CARID_RE.match(candidate) else None
+
+
+def normalize_extended_carid(code: str) -> Optional[str]:
+    """标准车牌之外，也接受子版本 / 多段格式（ABF-340-C、FC2-PPV-1234567）。
+
+    先走标准 ``normalize_carid``；失败后再按多段规则校验，并统一下划线为
+    减号。仅接受大写字母/数字和分隔符，避免把任意字符串拼进查询。
+    """
+    standard = normalize_carid(code)
+    if standard:
+        return standard
+    s = (code or "").strip().upper().replace("_", "-")
+    return s if MULTIPART_CARID_RE.fullmatch(s) else None
 
 
 def normalize_path_for_compare(p: str) -> str:

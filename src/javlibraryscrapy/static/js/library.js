@@ -14,7 +14,7 @@
 import { $, esc, fmtBytes, toast } from './utils.js';
 import { setupMonthPicker } from './month-picker.js';
 import { openGalleryLb } from './lightbox.js';
-import { openReviews } from './reviews.js';
+import { handleReviewsClick } from './reviews.js';
 
 export async function initLibrary() {
   $('toolbar-library').style.display = 'flex';
@@ -427,15 +427,7 @@ export async function initLibrary() {
   // 注：旧的 .rescan-btn 单部刷新按钮已被 .backfill-btn 取代（保留一切已有文件）。
   $('grid').addEventListener('click', async (e) => {
     // 0) 评论按钮（wanted / library 共用同一个弹窗）
-    const reviewsBtn = e.target.closest('.reviews-btn');
-    if (reviewsBtn) {
-      e.stopPropagation();
-      e.preventDefault();
-      const card = reviewsBtn.closest('.card');
-      const title = reviewsBtn.dataset.title || card?.querySelector('.name')?.textContent || '';
-      openReviews(reviewsBtn.dataset.code || card?.dataset.code || '', title);
-      return;
-    }
+    if (handleReviewsClick(e)) return;
     // 1) 单部补齐按钮
     const bbtn = e.target.closest('.backfill-btn');
     if (bbtn) {

@@ -19,9 +19,9 @@ import html
 import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 from curl_cffi import requests as curl_requests
@@ -44,6 +44,8 @@ _SEARCH_URL = "vl_searchbyid.php"
 _REVIEWS_URL = "videoreviews.php"
 _COMMENTS_URL = "videocomments.php"
 _ALL_LANG_MODE = "2"
+
+SectionKind = Literal["review", "comment"]
 
 # --------------------------------------------------------------------------- #
 # 错误类型
@@ -138,7 +140,9 @@ _CJK_LABELS = [
     "点击进入", "点击这里", "点此下载", "点此进入", "无水印", "無水印",
     "无码破解", "無碼破解", "高清无码", "高清無碼", "破解资源", "破解版",
     "资源主页", "新作推荐", "每日新片", "资源搜索引擎", "极速", "全速",
-    "超清", "无损", "無損", "中字",
+    "超清", "无损", "無損", "中字", "建议用迅雷", "建议使用迅雷", "推荐用迅雷",
+    "推荐使用迅雷", "请用迅雷", "迅雷下载", "迅雷", "建议用", "建议使用",
+    "推荐用", "推荐使用",
 ]
 
 _LATIN_LABELS = [
@@ -163,7 +167,11 @@ _LATIN_LABELS = [
     "ouo.io", "preview", "screenshot", "no watermark", "reducing mosaic",
     "censored", "uncensored", "leaked", "mkv", "rar", "zip", "7z", "1080p",
     "720p", "2160p", "4k", "fhd", "uhd", "sd", "streaming", "view all my posts",
-    "ltx",
+    "ltx", "here is the file", "here's the file", "here’s the file",
+    "here is the video", "here is the link", "here is a link", "here you go",
+    "here you are", "check this out", "check it out", "enjoy", "link below",
+    "file below", "file here", "download below", "click the link",
+    "use this link", "use the link", "here is", "here's",
 ]
 _CJK_LABEL_RE = re.compile(
     "|".join(re.escape(x) for x in sorted(_CJK_LABELS, key=len, reverse=True)),
@@ -327,7 +335,7 @@ class ReviewEntry:
     """单条评论 / 文章。``raw_text`` 只用于过滤，不对外返回。"""
 
     id: str
-    kind: str  # "review" | "comment"
+    kind: SectionKind
     author: str = ""
     country: str = ""
     author_posts: int = 0
@@ -353,6 +361,17 @@ class ReviewEntry:
             "date": self.date,
             "source_url": self.source_url,
         }
+
+
+@dataclass
+class SectionFetchResult:
+    """一类页面（评论或文章）的抓取结果。"""
+
+    entries: List[ReviewEntry] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
+    pages_fetched: int = 0
+    pages_total: int = 0
+    meta: Dict[str, str] = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------- #
@@ -394,7 +413,7 @@ def _to_float(value: str) -> Optional[float]:
     return number
 
 
-def parse_review_entries(html_content: str | Any, kind: str) -> List[ReviewEntry]:
+def parse_review_entries(html_content: str | Any, kind: SectionKind) -> List[ReviewEntry]:
     """解析一个评论页里的 ``table.review`` 或 ``table.comment``。"""
     if kind not in ("review", "comment"):
         raise ValueError("kind must be 'review' or 'comment'")
@@ -489,6 +508,25 @@ def comments_page_url(base_url: str, movie_id: str, page: int = 1) -> str:
 
 def search_url(base_url: str, code: str) -> str:
     return f"{urljoin(base_url, _SEARCH_URL)}?keyword={quote(code)}"
+
+
+_SECTION_ORDER: Tuple[SectionKind, ...] = ("review", "comment")
+_SECTION_URL_BUILDERS: Dict[SectionKind, Any] = {
+    "review": reviews_page_url,
+    "comment": comments_page_url,
+}
+_SECTION_MARKERS: Dict[SectionKind, str] = {
+    "review": "#video_reviews",
+    "comment": "#video_comments",
+}
+_SECTION_PAGE_KEYS: Dict[SectionKind, str] = {
+    "review": "reviews",
+    "comment": "comments",
+}
+_SECTION_LABELS: Dict[SectionKind, str] = {
+    "review": "评论",
+    "comment": "文章",
+}
 
 
 def extract_movie_id_from_url(url: str) -> str:
@@ -598,14 +636,14 @@ def _response_html(response: Any) -> str:
     return str(getattr(response, "text", "") or "")
 
 
-def _validate_section_page(html_content: str, kind: str) -> None:
+def _validate_section_page(html_content: str, kind: SectionKind) -> None:
     """确认当前响应确实是影片评论/文章页，而不是验证、维护或封禁页。
 
     这类页面通常 HTTP 200，但缺少 ``#video_reviews`` / ``#video_comments``
     和 ``#video_title``，如果不校验会被当成「0 条评论」缓存 30 分钟。
     """
     selector = Selector(html_content)
-    marker = "#video_reviews" if kind == "review" else "#video_comments"
+    marker = _SECTION_MARKERS[kind]
     if not selector.css(marker) and not selector.css("#video_title"):
         raise ReviewFetchError("JAVLibrary 返回了非评论页面（可能被验证/维护页拦截）")
 
@@ -630,17 +668,17 @@ def _fetch_section(
     session: Any,
     base_url: str,
     movie_id: str,
-    kind: str,
+    kind: SectionKind,
     max_pages: int,
     deadline: float,
-) -> Tuple[List[ReviewEntry], List[str], int, int, Dict[str, str]]:
+) -> SectionFetchResult:
     """抓取一类页面（评论或文章）。
 
-    返回 ``(entries, errors, pages_fetched, pages_total, meta)``。第一页失败
-    会抛出异常；后续页失败保留已抓到的内容，并把错误记到 errors 里。超过
-    整体 deadline 后停止翻页，避免慢站点把请求拖上几分钟。
+    第一页失败会抛出异常；后续页失败保留已抓到的内容，并把错误记到
+    ``SectionFetchResult.errors`` 里。超过整体 deadline 后停止翻页，避免
+    慢站点把请求拖上几分钟。
     """
-    url_builder = reviews_page_url if kind == "review" else comments_page_url
+    url_builder = _SECTION_URL_BUILDERS[kind]
     first_url = url_builder(base_url, movie_id, 1)
     first = _fetch_page(session, first_url, deadline=deadline)
     first_html = _response_html(first)
@@ -671,7 +709,13 @@ def _fetch_section(
             errors.append(f"第 {page} 页抓取失败：{exc}")
             # 后续页大概率同样失败，直接停，避免一直等超时。
             break
-    return entries, errors, pages_fetched, total_pages, meta
+    return SectionFetchResult(
+        entries=entries,
+        errors=errors,
+        pages_fetched=pages_fetched,
+        pages_total=total_pages,
+        meta=meta,
+    )
 
 
 def _convert_sections_to_payload(
@@ -690,10 +734,8 @@ def _convert_sections_to_payload(
     # 去重。若评论页 / 文章页里出现同 id 的条目，也只保留一份。
     deduped: Dict[Tuple[str, str], ReviewEntry] = {}
     for entry in [*reviews, *comments]:
-        if entry.kind == "review":
-            entry.source_url = f"{source_urls['reviews']}#review_{entry.id}"
-        else:
-            entry.source_url = f"{source_urls['comments']}#comment_{entry.id}"
+        page_key = _SECTION_PAGE_KEYS[entry.kind]
+        entry.source_url = f"{source_urls[page_key]}#{entry.kind}_{entry.id}"
         key = (entry.kind, entry.id or entry.text)
         if key not in deduped:
             deduped[key] = entry
@@ -759,39 +801,40 @@ def fetch_movie_reviews(
             movie_id = _resolve_movie_id(session, base_url, code_norm, deadline)
 
         errors: List[str] = []
-        reviews: List[ReviewEntry] = []
-        comments: List[ReviewEntry] = []
+        section_entries: Dict[SectionKind, List[ReviewEntry]] = {
+            kind: [] for kind in _SECTION_ORDER
+        }
         pages: Dict[str, Dict[str, Any]] = {}
         meta_title = movie_title
         meta_code = ""
-        # 用「这一分区是否成功拿到页面」判断整体是否失败；不能看
-        # reviews/comments 是否非空，否则成功的空评论页会被当成失败。
-        section_ok = {"review": False, "comment": False}
+        # 用「这一分区是否成功拿到页面」判断整体是否失败；不能看返回条目
+        # 是否非空，否则成功的空评论页会被当成失败。
+        section_ok: Dict[SectionKind, bool] = {
+            kind: False for kind in _SECTION_ORDER
+        }
 
-        for kind in ("review", "comment"):
+        for kind in _SECTION_ORDER:
+            page_key = _SECTION_PAGE_KEYS[kind]
             try:
-                entries, errs, fetched, total, meta = _fetch_section(
+                result = _fetch_section(
                     session, base_url, movie_id, kind, max_pages, deadline
                 )
-                errors.extend(errs)
+                errors.extend(result.errors)
                 section_ok[kind] = True
-                if kind == "review":
-                    reviews = entries
-                else:
-                    comments = entries
-                if meta.get("title") and not meta_title:
-                    meta_title = meta["title"]
-                if meta.get("code") and not meta_code:
-                    meta_code = meta["code"]
-                pages["reviews" if kind == "review" else "comments"] = {
-                    "fetched": fetched,
-                    "total": total,
-                    "truncated": total > fetched,
+                section_entries[kind] = result.entries
+                if result.meta.get("title") and not meta_title:
+                    meta_title = result.meta["title"]
+                if result.meta.get("code") and not meta_code:
+                    meta_code = result.meta["code"]
+                pages[page_key] = {
+                    "fetched": result.pages_fetched,
+                    "total": result.pages_total,
+                    "truncated": result.pages_total > result.pages_fetched,
                 }
             except Exception as exc:  # noqa: BLE001
-                error_text = f"{'评论' if kind == 'review' else '文章'}抓取失败：{exc}"
+                error_text = f"{_SECTION_LABELS[kind]}抓取失败：{exc}"
                 errors.append(error_text)
-                pages["reviews" if kind == "review" else "comments"] = {
+                pages[page_key] = {
                     "fetched": 0,
                     "total": 0,
                     "truncated": False,
@@ -804,16 +847,18 @@ def fetch_movie_reviews(
             meta_code = code_norm
 
         source_urls = {
-            "reviews": reviews_page_url(base_url, movie_id, 1),
-            "comments": comments_page_url(base_url, movie_id, 1),
+            _SECTION_PAGE_KEYS[kind]: _SECTION_URL_BUILDERS[kind](
+                base_url, movie_id, 1
+            )
+            for kind in _SECTION_ORDER
         }
         return _convert_sections_to_payload(
             code=code_norm,
             movie_id=movie_id,
             movie_title=meta_title,
             movie_code=meta_code,
-            reviews=reviews,
-            comments=comments,
+            reviews=section_entries["review"],
+            comments=section_entries["comment"],
             errors=errors,
             page_info=pages,
             source_urls=source_urls,

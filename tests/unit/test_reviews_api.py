@@ -118,6 +118,16 @@ def test_reviews_route_accepts_multipart_codes():
     assert [call[0] for call in service.calls] == ["ABF-340-C", "FC2-PPV-1234567"]
 
 
+def test_reviews_route_normalizes_underscore_multipart_code():
+    service = _FakeService()
+    client = _client(service)
+
+    res = client.get("/api/reviews/abf_340_c")
+
+    assert res.status_code == 200
+    assert service.calls == [("ABF-340-C", {"force": False})]
+
+
 def test_reviews_route_rejects_invalid_code():
     service = _FakeService()
     client = _client(service)
