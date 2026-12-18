@@ -65,7 +65,7 @@
           <button id="btn-all">全选</button>
           <button id="btn-none">清空</button>
           <button id="btn-invert">反选</button>
-          <button id="btn-export">导出编号</button>
+          <button id="btn-export">导出本页选中编号</button>
         </div>
       </details>
       <details class="toolbar-menu">
@@ -77,7 +77,10 @@
       </details>
       <span id="last-refresh" class="last-refresh" role="status"></span>
       <div class="selection-actions">
-        <span class="count" role="status">已选 <b id="sel-count">0</b> 部</span>
+        <span class="count" role="status" aria-atomic="true">
+          <span>本页已选 <b id="page-sel-count">0</b> 部</span>
+          <span>共选 <span id="sel-count">0</span> 部</span>
+        </span>
         <button id="btn-scrape" class="primary" aria-controls="panel" aria-expanded="false" disabled>抓取本页选中项</button>
       </div>
     </div>

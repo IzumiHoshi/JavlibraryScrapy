@@ -1,22 +1,22 @@
 /* 系统主题 · 画廊表面与交互颜色 */
 :root {
   color-scheme: light dark;
-  --bg: light-dark(#f1f4f2, #101916);
-  --bg-elev: light-dark(#ffffff, #17211e);
-  --card: light-dark(#ffffff, #192522);
-  --card-hover: light-dark(#f5faf7, #21312b);
-  --border: light-dark(#dbe4df, #30433b);
-  --border-strong: light-dark(#bdcdc5, #51665c);
-  --text: light-dark(#152820, #eef7f2);
-  --text-dim: light-dark(#415b50, #baccc3);
-  --text-faint: light-dark(#567065, #a1b6aa);
-  --accent: light-dark(#116c50, #83dfb5);
-  --on-accent: light-dark(#ffffff, #102b20);
-  --accent-soft: light-dark(#e1f2e9, #233d33);
-  --ok: light-dark(#246445, #8ee1ae);
-  --warn: light-dark(#805513, #f1ca7d);
-  --err: light-dark(#a33142, #ffadb5);
-  --shadow: 0 12px 36px light-dark(#203c3320, #060d0a88);
+  --bg: #f1f4f2;
+  --bg-elev: #ffffff;
+  --card: #ffffff;
+  --card-hover: #f5faf7;
+  --border: #dbe4df;
+  --border-strong: #bdcdc5;
+  --text: #152820;
+  --text-dim: #415b50;
+  --text-faint: #567065;
+  --accent: #116c50;
+  --on-accent: #ffffff;
+  --accent-soft: #e1f2e9;
+  --ok: #246445;
+  --warn: #805513;
+  --err: #a33142;
+  --shadow: 0 12px 36px #203c3320;
   --masthead: #16372e;
   --masthead-text: #f2fff7;
   --masthead-muted: #bbd6ca;
@@ -24,6 +24,27 @@
   --inset-left: max(var(--gutter), env(safe-area-inset-left));
   --inset-right: max(var(--gutter), env(safe-area-inset-right));
   --selection-space: 76px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #101916;
+    --bg-elev: #17211e;
+    --card: #192522;
+    --card-hover: #21312b;
+    --border: #30433b;
+    --border-strong: #51665c;
+    --text: #eef7f2;
+    --text-dim: #baccc3;
+    --text-faint: #a1b6aa;
+    --accent: #83dfb5;
+    --on-accent: #102b20;
+    --accent-soft: #233d33;
+    --ok: #8ee1ae;
+    --warn: #f1ca7d;
+    --err: #ffadb5;
+    --shadow: 0 12px 36px #060d0a88;
+  }
 }
 
   * { box-sizing: border-box; }
@@ -475,7 +496,7 @@
   .card-magnet .r-nas.r-nas-fail {
     background: rgba(239, 106, 106, 0.15); border-color: var(--err); color: var(--err);
   }
-  .empty { grid-column: 1 / -1; text-align: center; color: var(--text-faint); }
+  #grid > .empty { grid-column: 1 / -1; text-align: center; color: var(--text-faint); }
 
   /* ---------- 本地已有 badge ---------- */
   .local-badge {

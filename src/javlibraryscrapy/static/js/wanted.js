@@ -142,7 +142,9 @@ export async function initWanted() {
   }
   function refreshCount() {
     $('sel-count').textContent = selected.size;
-    const hasPageSelection = !listLoading && selectedOnPage().length > 0;
+    const pageCount = listLoading ? null : selectedOnPage().length;
+    $('page-sel-count').textContent = pageCount ?? '…';
+    const hasPageSelection = pageCount !== null && pageCount > 0;
     $('btn-export').disabled = !hasPageSelection;
     $('btn-scrape').disabled = !hasPageSelection || scrapeInProgress;
     $('btn-scrape').textContent = scrapeInProgress ? '抓取中…' : '抓取本页选中项';
@@ -1357,30 +1359,19 @@ export async function initWanted() {
       if (!res.ok) {
         throw new Error(data.detail || data.error || res.statusText);
       }
-      const summary = data.summary || {};
-      const results = data.results || [];
-
-      // 汇总 toast：成功 / 失败分两条，避免长串塞屏
-      const okResults = results.filter((r) => r.ok);
-      const failedResults = results.filter((r) => !r.ok);
-      if (okResults.length) {
-        const summaryList = okResults
-          .map((x) => `${x.code}${x.created ? ' 🆕' : ''}`)
-          .join(', ');
-        toast(`✅ 成功 ${summary.ok || okResults.length}/${summary.total || codes.length}：${summaryList}`);
+      if (!Array.isArray(data.results)) throw new Error('未收到添加结果');
+      const successful = new Set(data.results.filter(item => item.ok).map(item => item.code));
+      const pending = codes.filter(code => !successful.has(code));
+      const added = codes.length - pending.length;
+      // 仅移除服务端确认成功的编号。全部失败时保留输入格式。
+      if (added) addCodeInput.value = pending.join('\n');
+      if (pending.length) {
+        const reason = data.results.find(item => !item.ok && item.error)?.error;
+        toast(`成功 ${added}/${codes.length}，${pending.length} 部待重试。重新打开「添加车牌」可重试。${reason || ''}`, true);
+      } else {
+        toast(`成功添加 ${added} 部影片`);
       }
-      if (failedResults.length) {
-        const summaryList = failedResults
-          .map((x) => `${x.code}（${x.error || '失败'}）`)
-          .slice(0, 3)  // 最多展示前 3 条避免塞屏
-          .join('；');
-        const more = failedResults.length > 3 ? `；…还有 ${failedResults.length - 3} 条` : '';
-        toast(`❌ 失败 ${failedResults.length}：${summaryList}${more}`, true);
-      }
-      // 有任意一条成功 → 全表 reload（新车牌按 release_date 排序不一定在第一页，
-      // status chips / months 计数都可能变 → reload 最稳）。
-      // 全部失败 → 不动 grid。
-      if (okResults.length) {
+      if (added) {
         await load();
         await loadMonthsOnly();
         await loadStatusCountsOnly();
@@ -1421,7 +1412,6 @@ export async function initWanted() {
       addCodeInput.focus();
       return;
     }
-    addCodeInput.value = '';
     addCodeDialog.close();
     addCodes(codes);
   });
