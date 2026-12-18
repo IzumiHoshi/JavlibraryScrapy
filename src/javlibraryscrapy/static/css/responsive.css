@@ -481,6 +481,20 @@ main#grid {
   border-color: transparent;
   background: var(--accent-soft);
 }
+
+/* 窄屏：下拉菜单横向铺满工具栏。
+ * 默认下拉右对齐到 summary；summary 换行落到行首时，右对齐的菜单会伸出屏幕左缘，
+ * 而页面不能横向滚动，里面的按钮就点不到。这里改用 .toolbar 作定位包含块，
+ * 菜单不再依赖 summary 在行里的位置。 */
+@media (width < 480px) {
+  .toolbar { position: relative; }
+  .toolbar-menu { position: static; }
+  .toolbar-menu-content {
+    inset-block-start: auto;
+    inset-inline: 0;
+    margin-block-start: 5px;
+  }
+}
 button:focus-visible,
 select:focus-visible,
 summary:focus-visible,
