@@ -143,6 +143,48 @@ Python 入口额外支持 `--poll`（轮询间隔秒，默认 5），其余参�
 --skip-health-check`）。镜像较大时下载可能需要十几分钟；Ctrl+C 中断后 NAS
 仍会继续下载，稍后重跑会等待该任务完成。
 
+## Update-NasGalleryImageIncremental（不拉 GHCR，增量更新 NAS 画廊）
+
+当 `ghcr.io` 拉取失败/速度太慢时，在 NAS 现有的画廊镜像上直接叠当前 git 源码，
+重建本地容器（不发 GHCR 拉取请求）：
+
+1. `git archive` 当前 `-Ref`（默认 `HEAD`）的 `pyproject.toml / uv.lock /
+   README.md / src / scripts`；
+2. 通过 SSH 上传到 NAS，以当前容器镜像（或 `-BaseImage`）为基镜像，
+   在 NAS 本地 `docker build --pull=false` 一层新源码；
+3. 导入校验 `javlibraryscrapy.server.app`，然后用新镜像重建
+   `javlibraryscrapy-gallery`（保留 env、挂载、端口、重启策略、shm、日志配置），
+   探活 `/api/movies`，失败自动回滚旧容器；成功后删除备份容器。
+
+**只更新代码，不执行 `uv sync`，不会安装新的 Python / 浏览器依赖。**
+如果新版本改了依赖，先在可联网环境构建官方镜像，或把依赖做进基镜像后再用本脚本。
+
+```powershell
+pwsh scripts/Update-NasGalleryImageIncremental.ps1
+pwsh scripts/Update-NasGalleryImageIncremental.ps1 -Ref HEAD
+pwsh scripts/Update-NasGalleryImageIncremental.ps1 -BuildOnly
+pwsh scripts/Update-NasGalleryImageIncremental.ps1 -Force
+pwsh scripts/Update-NasGalleryImageIncremental.ps1 -BaseImage ghcr.io/izumihoshi/javlibraryscrapy:rollback-20261218-7b015c6
+```
+
+参数：`-Ref`（默认 `HEAD`；未提交改动不会进入镜像）、`-Container`（默认
+`javlibraryscrapy-gallery`）、`-Image`（默认 `ghcr.io/izumihoshi/javlibraryscrapy:latest`）、
+`-BaseImage`（默认当前容器镜像，必须是 NAS 本地已有镜像）、`-Port`（默认从容器端口映射推断）、
+`-HealthTimeout`（默认 90）、`-Force`（当前镜像已是目标提交时也重建/切换）、
+`-BuildOnly`（只构建校验、不切换容器）、`-SkipHealthCheck`。
+
+要求：
+
+- 本机有 `git`；NAS SSH 账号需 sudo 权限（脚本用 sudo 执行 Docker）。
+- SSH 凭据优先读 `NAS_SSH_USER / NAS_SSH_PASSWORD`，否则读两行凭据文件（第一行用户名、
+  第二行密码），默认 `~/scripts/nas_ssh_pass.txt`，可用 `NAS_SSH_PASSWORD_FILE` 指定；
+  `NAS_SSH_HOST` 默认取 `ZSPACE_HOST`（再回退 `192.168.0.47`），`NAS_SSH_PORT` 默认 `18188`。
+- 脚本需要 `paramiko`；PowerShell 包装层用 `uv run --group deploy` 自动带上。
+- 构建结果是本地镜像 `ghcr.io/izumihoshi/javlibraryscrapy:local-<短sha>`，并切成目标
+  `:latest`。旧镜像若没有其它标签，会自动打 `:rollback-<UTC时间>-<旧revision>`；
+  已有其它标签（例如之前的 `:local-<旧sha>`）则沿用。
+- 这是本地增量镜像，不是 GHCR 官方构建；Chromium、系统库和 Python 依赖沿用基镜像。
+
 ## export_mostwanted
 
 把 JAVLibrary「最想要」列表导出到本地库：每部影片一个文件夹，命名 `<CARID> <title>/`，内含：
