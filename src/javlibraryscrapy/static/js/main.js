@@ -24,6 +24,9 @@ document.addEventListener('click', (event) => {
     if (!menu.open) continue;
     const action = event.target.closest('.toolbar-menu-content button');
     if (menu.contains(event.target) && !action) continue;
+    // 「启动 / 停止」共用的按钮（data-keep-menu-open）：点击后菜单保持展开，
+    // 按钮变成「停止」时不必重新打开菜单才能取消。
+    if (action && menu.contains(action) && action.hasAttribute('data-keep-menu-open')) continue;
     menu.open = false;
     if (action && menu.contains(action) && document.activeElement === action) {
       menu.querySelector('summary').focus();

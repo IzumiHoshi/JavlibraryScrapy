@@ -315,6 +315,9 @@ export async function initLibrary() {
     const libStatus = $('lib-status');
     const s = libBackfillState;
     const j = s.job;
+    // 菜单收起时也看得到「有任务在跑」：summary 上加一个圆点，
+    // 提示「停止」按钮就在这个菜单里。
+    btn.closest('details')?.classList.toggle('has-running', s.status === 'running');
     if (s.status === 'running' && j) {
       // running 状态：按钮变成红色"停止"，可点击触发取消
       btn.disabled = false;

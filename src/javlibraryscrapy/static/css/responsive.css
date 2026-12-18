@@ -458,6 +458,15 @@ main#grid {
   background: var(--accent-soft);
   color: var(--accent);
 }
+/* 有后台任务在跑（如全库补齐）：summary 上加圆点，
+ * 提示「停止」按钮就在这个菜单里。 */
+.toolbar-menu.has-running > summary::before {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  content: '';
+}
 .toolbar-menu-content {
   position: absolute;
   inset-block-start: calc(100% + 5px);

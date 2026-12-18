@@ -1338,8 +1338,14 @@ export async function initWanted() {
   async function addCodes(codes) {
     const btn = $('btn-add-code');
     const orig = btn.textContent;
+    // 进度同时写到工具栏的 #last-refresh：提交对话框后「操作」菜单已经收起，
+    // 只改按钮文字的话，用户看不到抓取正在进行。
+    const statusEl = $('last-refresh');
+    const progressText = `🔍 抓取中… (${codes.length} 部)`;
     btn.disabled = true;
-    btn.textContent = `🔍 抓取中… (${codes.length} 部)`;
+    btn.textContent = progressText;
+    statusEl.textContent = progressText;
+    statusEl.classList.add('is-running');
 
     try {
       const res = await fetch('/api/wanted/batch-add', {
@@ -1384,6 +1390,11 @@ export async function initWanted() {
     } finally {
       btn.textContent = orig;
       btn.disabled = false;
+      // 文案已被别的状态（如手动刷新）覆盖时不要清掉它。
+      if (statusEl.textContent === progressText) {
+        statusEl.textContent = '';
+        statusEl.classList.remove('is-running');
+      }
     }
   }
   const addCodeDialog = $('add-code-dialog');
