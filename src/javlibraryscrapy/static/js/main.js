@@ -14,8 +14,29 @@ import { initReviews } from './reviews.js';
 const PAGE = location.pathname === '/library' ? 'library' : 'wanted';
 document.body.classList.toggle('page-library', PAGE === 'library');
 document.body.classList.toggle('page-wanted', PAGE === 'wanted');
-document.getElementById(PAGE === 'library' ? 'nav-library' : 'nav-wanted')
-  ?.classList.add('active');
+const activeNav = document.getElementById(PAGE === 'library' ? 'nav-library' : 'nav-wanted');
+activeNav.classList.add('active');
+activeNav.setAttribute('aria-current', 'page');
+
+const toolbarMenus = document.querySelectorAll('.toolbar-menu');
+document.addEventListener('click', (event) => {
+  for (const menu of toolbarMenus) {
+    if (!menu.open) continue;
+    const action = event.target.closest('.toolbar-menu-content button');
+    if (menu.contains(event.target) && !action) continue;
+    menu.open = false;
+    if (action && menu.contains(action) && document.activeElement === action) {
+      menu.querySelector('summary').focus();
+    }
+  }
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
+  const openMenu = [...toolbarMenus].find(menu => menu.open);
+  if (!openMenu) return;
+  openMenu.open = false;
+  openMenu.querySelector('summary').focus();
+});
 
 // ---- NSFW 隐藏开关 ----
 // 默认开启（图片 blur），用户点工具栏按钮后切换；状态写到 localStorage，
@@ -24,16 +45,10 @@ document.getElementById(PAGE === 'library' ? 'nav-library' : 'nav-wanted')
 const NSFW_KEY = 'jav-gallery-nsfw-hidden';
 function applyNsfwState(hidden) {
   document.body.classList.toggle('nsfw-hidden', !!hidden);
-  // 同步两个按钮的 aria-pressed + 文案
-  // HTML 结构：<button><span class=nsfw-icon>🔞</span><span class=nsfw-label>...</span></button>
-  // 触屏 CSS 隐藏 .nsfw-label（只显示图标，节省 toolbar 空间），
-  // 桌面端两者都显示。
-  const labelOn = 'NSFW 显示';     // 当前是 hidden，按钮是"切回显示"
-  const labelOff = 'NSFW 隐藏';
   document.querySelectorAll('.nsfw-toggle').forEach((btn) => {
     btn.setAttribute('aria-pressed', hidden ? 'true' : 'false');
     const labelEl = btn.querySelector('.nsfw-label');
-    if (labelEl) labelEl.textContent = hidden ? labelOn : labelOff;
+    if (labelEl) labelEl.textContent = hidden ? '海报模糊' : '海报清晰';
     btn.title = hidden
       ? '点击显示海报原图（当前已隐藏）'
       : '点击模糊海报（当前显示原图）';

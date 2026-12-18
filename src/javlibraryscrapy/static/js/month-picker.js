@@ -39,7 +39,7 @@ function _ensureDocHandlers() {
       const popup = $(p.popupId);
       if (!popup || popup.hidden) continue;
       if (e.target.closest(`#${p.popupId}`) || e.target.closest(`#${p.triggerId}`)) continue;
-      popup.hidden = true;
+      p.close();
       break;  // 同时只有一个 popup 是开的
     }
   });
@@ -47,7 +47,11 @@ function _ensureDocHandlers() {
     if (e.key !== 'Escape') return;
     for (const p of _popups) {
       const popup = $(p.popupId);
-      if (popup && !popup.hidden) { popup.hidden = true; break; }
+      if (popup && !popup.hidden) {
+        p.close();
+        $(p.triggerId).focus();
+        break;
+      }
     }
   });
 }
@@ -59,7 +63,10 @@ export function setupMonthPicker(opts) {
     getMonths, getMonth, setMonth, onChange,
   } = opts;
   _ensureDocHandlers();
-  _popups.add({ popupId, triggerId });
+  _popups.add({ popupId, triggerId, close: closePopup });
+  const trigger = $(triggerId);
+  trigger.setAttribute('aria-controls', popupId);
+  trigger.setAttribute('aria-expanded', 'false');
   let popupYear = 0;
 
   function render() {
@@ -112,6 +119,7 @@ export function setupMonthPicker(opts) {
       cell.addEventListener('click', () => {
         setMonth(key);
         closePopup();
+        trigger.focus();
         onChange(key);
       });
       grid.appendChild(cell);
@@ -124,11 +132,17 @@ export function setupMonthPicker(opts) {
     $(clearId).disabled = !month;
   }
 
-  function openPopup() { $(popupId).hidden = false; render(); }
-  function closePopup() { $(popupId).hidden = true; }
+  function openPopup() {
+    $(popupId).hidden = false;
+    trigger.setAttribute('aria-expanded', 'true');
+    render();
+  }
+  function closePopup() {
+    $(popupId).hidden = true;
+    trigger.setAttribute('aria-expanded', 'false');
+  }
 
-  $(triggerId).addEventListener('click', (e) => {
-    e.stopPropagation();
+  trigger.addEventListener('click', () => {
     if ($(popupId).hidden) openPopup();
     else closePopup();
   });
@@ -145,12 +159,14 @@ export function setupMonthPicker(opts) {
     e.stopPropagation();
     setMonth('unknown');
     closePopup();
+    trigger.focus();
     onChange('unknown');
   });
   $(clearId).addEventListener('click', (e) => {
     e.stopPropagation();
     setMonth('');
     closePopup();
+    trigger.focus();
     onChange('');
   });
   // document click/keydown 由模块级 _ensureDocHandlers() 统一处理（singleton），

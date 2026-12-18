@@ -1,41 +1,30 @@
+/* 系统主题 · 画廊表面与交互颜色 */
 :root {
-  color-scheme: dark;
-  --bg: #0e1014;
-  --bg-elev: #16191f;
-    --card: #1a1e25;
-    --card-hover: #1f242c;
-    --border: #2a3038;
-    --border-strong: #3a424d;
-    --text: #e6e9ee;
-    --text-dim: #9aa4b2;
-    --text-faint: #6b7482;
-    --accent: #4f8cff;
-    --accent-soft: rgba(79, 140, 255, 0.14);
-    --ok: #3ecf8e;
-    --warn: #e8b339;
-    --err: #ef6a6a;
-    --shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
-  }
-  @media (prefers-color-scheme: light) {
-    :root {
-      color-scheme: light;
-      --bg: #f5f6f8;
-      --bg-elev: #ffffff;
-      --card: #ffffff;
-      --card-hover: #f7f9fc;
-      --border: #e2e6ec;
-      --border-strong: #cbd2dc;
-      --text: #1b1f26;
-      --text-dim: #5c6675;
-      --text-faint: #8a93a1;
-      --accent: #2563eb;
-      --accent-soft: rgba(37, 99, 235, 0.10);
-      --ok: #12855c;
-      --warn: #9a6b06;
-      --err: #c23b3b;
-      --shadow: 0 8px 28px rgba(15, 23, 42, 0.12);
-    }
-  }
+  color-scheme: light dark;
+  --bg: light-dark(#f1f4f2, #101916);
+  --bg-elev: light-dark(#ffffff, #17211e);
+  --card: light-dark(#ffffff, #192522);
+  --card-hover: light-dark(#f5faf7, #21312b);
+  --border: light-dark(#dbe4df, #30433b);
+  --border-strong: light-dark(#bdcdc5, #51665c);
+  --text: light-dark(#152820, #eef7f2);
+  --text-dim: light-dark(#415b50, #baccc3);
+  --text-faint: light-dark(#567065, #a1b6aa);
+  --accent: light-dark(#116c50, #83dfb5);
+  --on-accent: light-dark(#ffffff, #102b20);
+  --accent-soft: light-dark(#e1f2e9, #233d33);
+  --ok: light-dark(#246445, #8ee1ae);
+  --warn: light-dark(#805513, #f1ca7d);
+  --err: light-dark(#a33142, #ffadb5);
+  --shadow: 0 12px 36px light-dark(#203c3320, #060d0a88);
+  --masthead: #16372e;
+  --masthead-text: #f2fff7;
+  --masthead-muted: #bbd6ca;
+  --gutter: clamp(12px, 3vw, 40px);
+  --inset-left: max(var(--gutter), env(safe-area-inset-left));
+  --inset-right: max(var(--gutter), env(safe-area-inset-right));
+  --selection-space: 76px;
+}
 
   * { box-sizing: border-box; }
   html, body { height: 100%; }
@@ -57,34 +46,11 @@
     border-bottom: 1px solid var(--border);
     padding: 12px 18px;
   }
-  .title-row { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
-  h1 { margin: 0; font-size: 17px; font-weight: 650; letter-spacing: .2px; }
-  .source { color: var(--text-faint); font-size: 12px; }
-  .nav-bar {
-    display: flex; gap: 4px;
-    margin-top: 10px;
-    border-bottom: 1px solid var(--border);
-    padding-bottom: 8px;
-  }
-  .nav-bar a {
-    padding: 6px 14px;
-    color: var(--text-dim);
-    text-decoration: none;
-    border-radius: 8px 8px 0 0;
-    font-size: 13px;
-    font-weight: 500;
-    border: 1px solid transparent;
-    border-bottom: none;
-  }
-  .nav-bar a:hover { background: var(--card-hover); color: var(--text); }
-  .nav-bar a.active {
-    color: var(--accent);
-    background: var(--card);
-    border-color: var(--border);
-    border-bottom: 1px solid var(--card);
-    margin-bottom: -1px;
-    font-weight: 600;
-  }
+  .title-row { display: flex; }
+  h1 { margin: 0; }
+  .source { font-size: 12px; }
+  .nav-bar { display: flex; }
+  .nav-bar a { text-decoration: none; font-size: 13px; font-weight: 600; }
   .toolbar {
     display: flex; align-items: center; gap: 8px;
     flex-wrap: wrap; margin-top: 10px;
@@ -119,16 +85,10 @@
   }
   button:hover:not(:disabled) { background: var(--card-hover); border-color: var(--border-strong); }
   button:disabled { opacity: .45; cursor: not-allowed; }
-  /* 统一按钮 focus 样式：去掉浏览器默认蓝边框 + 透明背景，跟 hover 区分
-   * 用户点过的 chip 不能再"看起来像未选中"——focus 态强制保持 .active 视觉
-   * （仅 .status-filter 内的 chip；其它按钮保留浏览器默认 focus 提示） */
-  .status-filter .chip-btn:focus { outline: none; }
-  .status-filter .chip-btn:focus-visible { outline: none; }
   button.primary {
-    background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600;
+    background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 650;
   }
   button.primary:hover:not(:disabled) { filter: brightness(1.08); background: var(--accent); }
-  .spacer { flex: 1; }
   /* toolbar 里的「已选 N / total」：纯文字状态指示，不加框 / 背景。
    * 不做成按钮样（避免误导用户去点），只通过行内 inline-flex + accent 色数字
    * 跟周围按钮形成「可操作 vs 只读」分组。高度靠 min-height + line-height
@@ -216,18 +176,10 @@
   .nsfw-toggle .nsfw-label { display: inline; }
 
 
-  /* ---------- 状态筛选 chips（/wanted） ----------
-   * 高度统一：外框 padding+border = 3px，chip 内 padding 5x10 + 13px 字 ≈ 30px，
-   * 合计 33px = .toolbar button（padding 7x12 + 14px 字 ≈ 33px）。
-   */
+  /* ---------- 状态筛选 ---------- */
   .status-filter {
-    display: inline-flex; align-items: center; gap: 3px;
-    padding: 0;
     background: var(--bg);
     border: 1px solid var(--border);
-    border-radius: 8px;
-    min-height: 33px;            /* 跟 .toolbar button 同高，避免 flex-wrap 后错位 */
-    box-sizing: border-box;
   }
   .status-filter .chip-btn {
     display: inline-flex; align-items: center; gap: 4px;
@@ -245,12 +197,6 @@
     background: var(--card-hover);
     color: var(--text);
   }
-  .status-filter .chip-btn.active {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #fff;
-    font-weight: 600;
-  }
   .status-filter .chip-btn .count {
     display: inline-flex;        /* flex 居中，比 inline-block 更精准 */
     align-items: center;
@@ -265,12 +211,6 @@
     font-variant-numeric: tabular-nums;
     vertical-align: middle;
   }
-  /* active 态（accent 蓝填充）：count 用深蓝底 + 白字，对比强 */
-  .status-filter .chip-btn.active .count {
-    background: rgba(0, 0, 0, 0.25);
-    color: #fff;
-  }
-  /* 非 active 态（透明背景）：count 用 card-hover 浅灰底 + 文字色 */
   .status-filter .chip-btn:not(.active) .count {
     background: var(--card-hover);
     color: var(--text-dim);
@@ -356,7 +296,7 @@
   .month-cell.active {
     background: var(--accent);
     border-color: var(--accent);
-    color: #fff;
+    color: var(--on-accent);
   }
   .month-cell.empty { opacity: .35; cursor: not-allowed; grid-column: auto; }
   .month-cell:disabled:not(.active) { opacity: .35; cursor: not-allowed; }
@@ -369,7 +309,7 @@
     min-height: 10.5px;
   }
   .month-cell .month-count.empty { visibility: hidden; }
-  .month-cell.active .month-count { color: rgba(255, 255, 255, .75); }
+  .month-cell.active .month-count { color: var(--on-accent); }
   .month-popup-foot {
     display: flex;
     justify-content: space-between;
@@ -564,9 +504,9 @@
     position: absolute;
     bottom: 6px; right: 6px;
     padding: 3px 7px;
-    background: rgba(91, 159, 255, 0.15);
-    color: var(--accent, #5b9fff);
-    border: 1px solid rgba(91, 159, 255, 0.4);
+    background: var(--accent-soft);
+    color: var(--accent);
+    border: 1px solid var(--border-strong);
     border-radius: 99px;
     font-size: 11px;
     font-weight: 600;
@@ -613,9 +553,9 @@
     border: 1px solid rgba(167, 139, 250, 0.4);
   }
   .nas-badge.downloading {
-    background: rgba(91, 159, 255, 0.15);
-    color: var(--accent, #5b9fff);
-    border: 1px solid rgba(91, 159, 255, 0.4);
+    background: var(--accent-soft);
+    color: var(--accent);
+    border: 1px solid var(--border-strong);
     /* 微动画：纯色 → 半透 → 纯色，让人一眼看出"还在跑" */
     animation: nas-pulse 2s ease-in-out infinite;
   }
