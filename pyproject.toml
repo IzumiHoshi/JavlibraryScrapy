@@ -47,6 +47,9 @@ packages = ["src/javlibraryscrapy"]
 # Dev 依赖（PEP 735）。`uv sync --group dev` 装；uv run pytest 默认也会带上。
 # httpx 已在主依赖里，无需重复。
 [dependency-groups]
+deploy = [
+    "paramiko>=3.5.0",
+]
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",

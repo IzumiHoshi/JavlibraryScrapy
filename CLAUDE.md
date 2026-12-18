@@ -67,6 +67,9 @@ uv run python -m javlibraryscrapy.cli.fix_nfo_separators --library-root "Z:\\Pri
 uv run python -m javlibraryscrapy.cli.fix_nfo_separators --library-root "Z:\\Private\\JAV" --apply  # 真正清理
 # 一键登录极空间 NAS，更新画廊容器使用的 GHCR 镜像（拉取 + 重建容器 + 探活）：
 pwsh scripts/Update-NasGalleryImage.ps1 [-Image ghcr.io/izumihoshi/javlibraryscrapy:latest] [-Container javlibraryscrapy-gallery] [-Timeout 3600] [-TaskWait 30] [-Port 8000] [-SkipHealthCheck]
+# 网络受限时更新画廊：不拉 GHCR，在 NAS 当前镜像上叠当前 git 源码构建增量镜像并重建容器
+# （通过 SSH 操作，需要 NAS SSH 凭据 + sudo；包装层自动带 `uv run --group deploy`）：
+pwsh scripts/Update-NasGalleryImageIncremental.ps1 [-Ref HEAD] [-Container javlibraryscrapy-gallery] [-Image ghcr.io/izumihoshi/javlibraryscrapy:latest] [-BaseImage <本地镜像>] [-Port 8000] [-HealthTimeout 90] [-Force] [-BuildOnly] [-SkipHealthCheck]
 
 # 端到端工作流：移动大视频 → 去除 "@" 前缀 → 抓取
 uv run python -m javlibraryscrapy.cli.workflow <download_path> <intermediate_path> <output_path> [--min-size 500] [--preview]
@@ -194,6 +197,7 @@ uv run python tests/integration/test_gallery_server_library.py # 离线跑画廊
 > - `Start-GalleryServer.ps1` —— FastAPI 画廊的后台启停 / 探活（PID + 端口双定位，日志写到 `output/.gallery_server.log`）。
 > - `Sync-LibraryCoverNames.ps1` —— 把本机 `<carid> <title>-poster.jpg` 等命名复制成 `library_scanner` 识别的标准名。
 > - `Update-NasGalleryImage.ps1` —— 一键登录极空间 NAS，拉取最新镜像、重建画廊容器并探活 `/api/movies`。
+> - `Update-NasGalleryImageIncremental.ps1` —— 通过 SSH 在 NAS 上以当前容器镜像为基镜像叠当前 git 快照，构建本地增量镜像并重建画廊容器（不拉 GHCR；只覆盖代码，不执行 `uv sync`）。依赖 `deploy` 依赖组的 `paramiko`，细节见 `scripts/README.md`。
 > - `Move-VideoFiles.ps1` / `Rename-FilesByAtSymbol.ps1` —— 对应早期的 `src/javlibraryscrapy/cli/move_videos.py` / `src/javlibraryscrapy/cli/rename_at_symbol.py`，保留以备旧流程使用。
 
 ### `src/javlibraryscrapy/cli/workflow.py`（权威的端到端流水线）
@@ -235,7 +239,7 @@ uv run python tests/integration/test_gallery_server_library.py # 离线跑画廊
 - `temp/` — `tests/unit/verify_parsing.py` 的测试夹具：调试 JAVLibrary 解析时把 HTML 响应文件保存到这里。
 - `.claude/` — 本项目的 Claude Code 配置（`settings.json` 启用 `frontend-design` 插件、`settings.local.json` 放行 `Bash(*)`）。添加允许的权限或 hooks 时编辑这里。
 - `.pytest_cache/` — pytest 跑测试时的本地缓存目录（自动生成），可安全删除；项目里 `tests/` 既有 pytest 套件也有手动调试脚本。
-- `pyproject.toml` — 默认索引为阿里云 PyPI 镜像，`torch` 从 NJU 镜像拉取（显式 override）。`uv sync` 会使用这些配置；在镜像不可达的网络环境下，可用 `UV_INDEX_URL` 覆盖。运行时依赖包含 `fastapi`/`starlette`/`uvicorn`/`pydantic`/`pydantic-settings`（画廊用）。`[project.scripts]` 暴露 5 个 console_script 入口：`javlibraryscrapy-gallery` / `javlibraryscrapy-export` / `javlibraryscrapy-workflow` / `javlibraryscrapy-move` / `javlibraryscrapy-rename`。
+- `pyproject.toml` — 默认索引为阿里云 PyPI 镜像，`torch` 从 NJU 镜像拉取（显式 override）。`uv sync` 会使用这些配置；在镜像不可达的网络环境下，可用 `UV_INDEX_URL` 覆盖。运行时依赖包含 `fastapi`/`starlette`/`uvicorn`/`pydantic`/`pydantic-settings`（画廊用）。`[project.scripts]` 暴露 5 个 console_script 入口：`javlibraryscrapy-gallery` / `javlibraryscrapy-export` / `javlibraryscrapy-workflow` / `javlibraryscrapy-move` / `javlibraryscrapy-rename`。`[dependency-groups] deploy` 里的 `paramiko` 只给增量 NAS 镜像脚本用，不装进运行镜像。
 - `docs/archive/` — 历史开发文档（Scrapling 迁移、403 排查、归档的 JAVLibrary-scraper skill 描述在 `docs/archive/SKILL.md`）。`docs/library-feature.md` 是本地库功能的设计文档。`docs/refresh-flows.md` 整理了画廊里 3 个刷新按钮（手动刷新 / 刷新库 / 单部 ↻）的完整工作流程（前端 → API → 后台 → 落盘 → 轮询）。
 
 ## 配置（`.env`）
@@ -258,6 +262,9 @@ ORGANIZE_ACCEPT_COMPLETE_PARTIALS=false   # 整理时是否接受「内容已完
 MOSTWANTED_INDEX=output/javlibrary_movies.json # wanted JSON 路径（默认 output/）
 MAGNETS_INDEX=output/magnets.json         # 磁力结果 JSON 路径（默认 output/）
 ZSPACE_ENABLED=false                       # 极空间 NAS 集成（所有 ZSPACE_* 都在 .env，运行时只读）
+NAS_SSH_HOST=192.168.0.47                 # 增量镜像脚本 SSH 主机（默认取 ZSPACE_HOST）
+NAS_SSH_PORT=18188                        # 增量镜像脚本 SSH 端口
+# NAS_SSH_USER / NAS_SSH_PASSWORD 或 NAS_SSH_PASSWORD_FILE（两行：用户名/密码）提供 SSH 凭据
 USER_AGENT=Mozilla/5.0 (...)
 DOWNLOAD_TIMEOUT=10
 VERIFY_SSL=false
