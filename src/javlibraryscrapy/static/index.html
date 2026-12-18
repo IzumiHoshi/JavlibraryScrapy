@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
   <title>影片画廊</title>
   <link rel="stylesheet" href="/static/css/app.css">
@@ -11,108 +11,135 @@
 <body class="page-wanted">
 
 <header>
-  <div class="title-row">
-    <h1>影片画廊</h1>
-    <span class="source" id="source">加载中…</span>
-  </div>
-  <nav class="nav-bar">
-    <a href="/wanted" id="nav-wanted">最想要列表</a>
-    <a href="/library" id="nav-library">本地库</a>
-  </nav>
-
-  <!-- /wanted 工具栏：月份筛选 + 搜索 + 抓取 + 刷新 -->
-  <div class="toolbar" id="toolbar-wanted" style="display:none">
-    <input type="search" id="search" placeholder="搜索车牌或标题…" autocomplete="off">
-    <div class="status-filter" id="w-status-filter" role="group" aria-label="按状态筛选">
-      <button class="chip-btn active" data-status="" type="button" title="不过滤状态">全部 <span class="count" data-status-count>—</span></button>
-      <button class="chip-btn" data-status="downloading" type="button" title="NAS 正在下载">下载中 <span class="count" data-status-count>—</span></button>
-      <button class="chip-btn" data-status="downloaded" type="button" title="NAS 已下载，未整理到本地库">已下载 <span class="count" data-status-count>—</span></button>
-      <button class="chip-btn" data-status="organized" type="button" title="本地库已收录">已整理 <span class="count" data-status-count>—</span></button>
-      <button class="chip-btn" data-status="deleted" type="button" title="手动删除本地文件夹后标记为已删除">已删除 <span class="count" data-status-count>—</span></button>
-      <button class="chip-btn" data-status="none" type="button" title="无任何 NAS / 本地库标记">无标记 <span class="count" data-status-count>—</span></button>
+  <div class="masthead">
+    <div class="title-row">
+      <h1>影片画廊</h1>
+      <span class="source" id="source">加载中…</span>
     </div>
-    <div class="month-picker-wrap">
-      <button id="btn-w-month" class="month-trigger" type="button" title="按发行月份筛选">
-        <span id="w-month-trigger-label">全部月份</span>
-        <span class="caret">▾</span>
-      </button>
-      <div class="month-popup" id="w-month-popup" hidden role="dialog" aria-label="按月份筛选">
-        <div class="month-popup-head">
-          <button class="icon-btn" id="w-year-prev" type="button" title="上一年">‹</button>
-          <span class="year-display" id="w-year-display">— 年</span>
-          <button class="icon-btn" id="w-year-next" type="button" title="下一年">›</button>
-        </div>
-        <div class="month-grid" id="w-month-grid"></div>
-        <div class="month-popup-foot">
-          <button class="chip-btn" id="w-month-unknown" type="button">未知月份 <span class="count">0</span></button>
-          <button class="chip-btn" id="w-month-clear" type="button">清除筛选</button>
+    <nav class="nav-bar" aria-label="画廊页面">
+      <a href="/wanted" id="nav-wanted">最想要列表</a>
+      <a href="/library" id="nav-library">本地库</a>
+    </nav>
+  </div>
+
+  <div class="workspace-bar">
+
+    <!-- /wanted 工具栏：月份筛选 + 搜索 + 抓取 + 刷新 -->
+    <div class="toolbar" id="toolbar-wanted" style="display:none">
+      <div class="search-tools">
+        <input type="search" id="search" aria-label="搜索车牌或标题" placeholder="搜索车牌或标题…" autocomplete="off">
+        <button id="btn-nsfw-w" class="nsfw-toggle" type="button" aria-label="模糊海报" aria-pressed="false" title="关闭时海报模糊显示（默认）">
+          <span class="nsfw-icon" aria-hidden="true"></span>
+          <span class="nsfw-label" aria-hidden="true">海报模糊</span>
+        </button>
+      </div>
+      <div class="status-filter" id="w-status-filter" role="group" aria-label="按状态筛选">
+        <button class="chip-btn active" data-status="" type="button" title="不过滤状态">全部 <span class="count" data-status-count>—</span></button>
+        <button class="chip-btn" data-status="downloading" type="button" title="NAS 正在下载">下载中 <span class="count" data-status-count>—</span></button>
+        <button class="chip-btn" data-status="downloaded" type="button" title="NAS 已下载，未整理到本地库">已下载 <span class="count" data-status-count>—</span></button>
+        <button class="chip-btn" data-status="organized" type="button" title="本地库已收录">已整理 <span class="count" data-status-count>—</span></button>
+        <button class="chip-btn" data-status="deleted" type="button" title="手动删除本地文件夹后标记为已删除">已删除 <span class="count" data-status-count>—</span></button>
+        <button class="chip-btn" data-status="none" type="button" title="无任何 NAS / 本地库标记">无标记 <span class="count" data-status-count>—</span></button>
+      </div>
+      <div class="month-picker-wrap">
+        <button id="btn-w-month" class="month-trigger" type="button" title="按发行月份筛选">
+          <span id="w-month-trigger-label">全部月份</span>
+          <span class="caret">▾</span>
+        </button>
+        <div class="month-popup" id="w-month-popup" hidden role="dialog" aria-label="按月份筛选">
+          <div class="month-popup-head">
+            <button class="icon-btn" id="w-year-prev" type="button" title="上一年">‹</button>
+            <span class="year-display" id="w-year-display">— 年</span>
+            <button class="icon-btn" id="w-year-next" type="button" title="下一年">›</button>
+          </div>
+          <div class="month-grid" id="w-month-grid"></div>
+          <div class="month-popup-foot">
+            <button class="chip-btn" id="w-month-unknown" type="button">未知月份 <span class="count">0</span></button>
+            <button class="chip-btn" id="w-month-clear" type="button">清除筛选</button>
+          </div>
         </div>
       </div>
-    </div>
-    <button id="btn-all">全选</button>
-    <button id="btn-none">清空</button>
-    <button id="btn-invert">反选</button>
-    <span class="spacer"></span>
-    <span class="count">已选 <b id="sel-count">0</b> / <span id="total">0</span></span>
-    <span id="last-refresh" class="last-refresh"></span>
-    <button id="btn-refresh" title="抓取 Most Wanted → 合并 → 逐条抓 JavBus 详情">🔄 手动刷新</button>
-    <button id="btn-add-code" title="手动输入车牌，去 JAVBus 搜索并加入 wanted 列表（用于补充 Most Wanted 没有的车）">➕ 添加车牌</button>
-    <button id="btn-export">导出 code</button>
-    <button id="btn-scrape" class="primary">抓取选中的磁力</button>
-    <button id="btn-nsfw-w" class="nsfw-toggle" type="button" aria-pressed="false" title="关闭时海报模糊显示（默认）">
-      <span class="nsfw-icon" aria-hidden="true">🔞</span>
-      <span class="nsfw-label">NSFW 隐藏</span>
-    </button>
-  </div>
-
-  <!-- /library 工具栏 -->
-  <div class="toolbar" id="toolbar-library" style="display:none">
-    <input type="search" id="lib-search" placeholder="搜索车牌 / 标题 / 演员…" autocomplete="off">
-    <select id="lib-sort" style="padding:7px 11px;background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--text);font:inherit;">
-      <option value="released" selected>按发售时间</option>
-      <option value="carid">按车牌</option>
-      <option value="mtime">按修改时间</option>
-    </select>
-    <div class="month-picker-wrap">
-      <button id="btn-month" class="month-trigger" type="button" title="按发行月份筛选">
-        <span id="month-trigger-label">全部月份</span>
-        <span class="caret">▾</span>
-      </button>
-      <div class="month-popup" id="month-popup" hidden role="dialog" aria-label="按月份筛选">
-        <div class="month-popup-head">
-          <button class="icon-btn" id="year-prev" type="button" title="上一年">‹</button>
-          <span class="year-display" id="year-display">— 年</span>
-          <button class="icon-btn" id="year-next" type="button" title="下一年">›</button>
+      <details class="toolbar-menu">
+        <summary>批量选择</summary>
+        <div class="toolbar-menu-content">
+          <button id="btn-all">全选</button>
+          <button id="btn-none">清空</button>
+          <button id="btn-invert">反选</button>
+          <button id="btn-export">导出本页选中编号</button>
         </div>
-        <div class="month-grid" id="month-grid"></div>
-        <div class="month-popup-foot">
-          <button class="chip-btn" id="month-unknown" type="button">未知月份 <span class="count">0</span></button>
-          <button class="chip-btn" id="month-clear" type="button">清除筛选</button>
+      </details>
+      <details class="toolbar-menu">
+        <summary>操作</summary>
+        <div class="toolbar-menu-content">
+          <button id="btn-refresh" title="抓取 Most Wanted → 合并 → 逐条抓 JavBus 详情">手动刷新</button>
+          <button id="btn-add-code" title="手动输入车牌，去 JAVBus 搜索并加入 wanted 列表">添加车牌</button>
         </div>
+      </details>
+      <span id="last-refresh" class="last-refresh" role="status"></span>
+      <div class="selection-actions">
+        <span class="count" role="status" aria-atomic="true">
+          <span>本页已选 <b id="page-sel-count">0</b> 部</span>
+          <span>共选 <span id="sel-count">0</span> 部</span>
+        </span>
+        <button id="btn-scrape" class="primary" aria-controls="panel" aria-expanded="false" disabled>抓取本页选中项</button>
       </div>
     </div>
-    <button id="btn-lib-rescan">刷新库</button>
-    <button id="btn-lib-backfill" title="扫描全库 + 检查缺失 + 从 JAVBus 补齐 NFO / 封面 / 样图（不触碰已有文件）">补齐缺失</button>
-    <span class="spacer"></span>
-    <span class="count" id="lib-status">—</span>
-    <button id="btn-nsfw-l" class="nsfw-toggle" type="button" aria-pressed="false" title="关闭时海报模糊显示（默认）">
-      <span class="nsfw-icon" aria-hidden="true">🔞</span>
-      <span class="nsfw-label">NSFW 隐藏</span>
-    </button>
+
+    <!-- /library 工具栏 -->
+    <div class="toolbar" id="toolbar-library" style="display:none">
+      <div class="search-tools">
+        <input type="search" id="lib-search" aria-label="搜索车牌、标题或演员" placeholder="搜索车牌 / 标题 / 演员…" autocomplete="off">
+        <button id="btn-nsfw-l" class="nsfw-toggle" type="button" aria-label="模糊海报" aria-pressed="false" title="关闭时海报模糊显示（默认）">
+          <span class="nsfw-icon" aria-hidden="true"></span>
+          <span class="nsfw-label" aria-hidden="true">海报模糊</span>
+        </button>
+      </div>
+      <select id="lib-sort" aria-label="排序">
+        <option value="released" selected>按发售时间</option>
+        <option value="carid">按车牌</option>
+        <option value="mtime">按修改时间</option>
+      </select>
+      <div class="month-picker-wrap">
+        <button id="btn-month" class="month-trigger" type="button" title="按发行月份筛选">
+          <span id="month-trigger-label">全部月份</span>
+          <span class="caret">▾</span>
+        </button>
+        <div class="month-popup" id="month-popup" hidden role="dialog" aria-label="按月份筛选">
+          <div class="month-popup-head">
+            <button class="icon-btn" id="year-prev" type="button" title="上一年">‹</button>
+            <span class="year-display" id="year-display">— 年</span>
+            <button class="icon-btn" id="year-next" type="button" title="下一年">›</button>
+          </div>
+          <div class="month-grid" id="month-grid"></div>
+          <div class="month-popup-foot">
+            <button class="chip-btn" id="month-unknown" type="button">未知月份 <span class="count">0</span></button>
+            <button class="chip-btn" id="month-clear" type="button">清除筛选</button>
+          </div>
+        </div>
+      </div>
+      <details class="toolbar-menu">
+        <summary>操作</summary>
+        <div class="toolbar-menu-content">
+          <button id="btn-lib-rescan">刷新库</button>
+          <button id="btn-lib-backfill" data-keep-menu-open title="扫描全库并补齐缺失的 NFO、封面和样图">补齐缺失</button>
+        </div>
+      </details>
+      <span class="count" id="lib-status" role="status">—</span>
+    </div>
+
+    <!-- /library 当前筛选（演员等，可点 × 清除） -->
+    <div class="active-filters" id="active-filters" style="display:none"></div>
+
+    <div id="banner" hidden></div>
   </div>
-
-  <!-- /library 当前筛选（演员等，可点 × 清除） -->
-  <div class="active-filters" id="active-filters" style="display:none"></div>
-
-  <div id="banner" hidden></div>
 </header>
 
 <main id="grid"></main>
 
-<aside id="panel">
+<aside id="panel" aria-labelledby="scrape-title" inert>
   <div class="panel-head">
-    <h2>磁力抓取</h2>
-    <button class="icon-btn" id="btn-close" title="收起">×</button>
+    <h2 id="scrape-title">磁力抓取</h2>
+    <button class="icon-btn" id="btn-close" title="收起" aria-label="收起">×</button>
   </div>
   <div class="progress-wrap">
     <div class="progress-text">
@@ -135,6 +162,20 @@
     <div class="outputs" id="outputs"></div>
   </div>
 </aside>
+
+<dialog id="add-code-dialog" aria-labelledby="add-code-title">
+  <form id="add-code-form">
+    <h2 id="add-code-title">添加车牌</h2>
+    <label for="add-code-input">车牌编号</label>
+    <p id="add-code-hint">可粘贴多行，每次最多添加 20 部。</p>
+    <textarea id="add-code-input" placeholder="ABC-123, DEF-456" aria-describedby="add-code-hint add-code-error" spellcheck="false" autocapitalize="characters" autofocus></textarea>
+    <p id="add-code-error" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button id="add-code-cancel" type="button">取消</button>
+      <button class="primary" type="submit">开始抓取</button>
+    </div>
+  </form>
+</dialog>
 
 <div id="tooltip" hidden></div>
 <div id="lightbox" hidden role="dialog" aria-label="查看大图"><img id="lightbox-img" alt=""><div class="lb-caption" id="lightbox-cap"></div></div>

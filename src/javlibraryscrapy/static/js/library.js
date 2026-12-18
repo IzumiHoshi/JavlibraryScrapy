@@ -114,11 +114,10 @@ export async function initLibrary() {
       : '';
     return `
       <div class="card${noVideoCls}" data-code="${esc(m.carid)}" data-folder="${esc(m.folder)}" tabindex="0">
-        ${backfillBtn}
-        <img class="cover" src="${esc(localCoverUrl(m.folder))}" alt="" loading="lazy"
-             referrerpolicy="no-referrer" onerror="this.classList.add('broken')">
-        ${badge}
-        ${sampleBadge}
+        <div class="cover-frame">
+          <img class="cover" src="${esc(localCoverUrl(m.folder))}" alt="" loading="lazy"
+               referrerpolicy="no-referrer" onerror="this.classList.add('broken')">
+        </div>
         <div class="body">
           <div class="code">${esc(m.carid)}</div>
           <div class="name">${esc(m.title || '(无标题)')}</div>
@@ -130,8 +129,10 @@ export async function initLibrary() {
           </div>
           ${m.release_date ? `<div class="meta-line"><span class="icon">📅 ${esc(m.release_date)}</span></div>` : ''}
           <div class="meta-line"><span class="icon">👤</span> ${actorsHtml}</div>
+          <div class="card-badges">${badge}${sampleBadge}</div>
           <div class="card-links">
             <button class="reviews-btn" type="button" data-code="${esc(m.carid)}" data-title="${esc(m.title || '')}" title="查看 JAVLibrary 评论（按点赞排序，已过滤广告/纯链接）">💬 评论</button>
+            <div class="card-actions">${backfillBtn}</div>
           </div>
           <div class="folder" title="${esc(m.folder)}">${esc(m.folder)}</div>
         </div>
@@ -314,6 +315,9 @@ export async function initLibrary() {
     const libStatus = $('lib-status');
     const s = libBackfillState;
     const j = s.job;
+    // 菜单收起时也看得到「有任务在跑」：summary 上加一个圆点，
+    // 提示「停止」按钮就在这个菜单里。
+    btn.closest('details')?.classList.toggle('has-running', s.status === 'running');
     if (s.status === 'running' && j) {
       // running 状态：按钮变成红色"停止"，可点击触发取消
       btn.disabled = false;

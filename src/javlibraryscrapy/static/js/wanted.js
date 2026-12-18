@@ -43,6 +43,9 @@ export async function initWanted() {
   let selected = new Set();
   let pollTimer = null;
   let jobId = null;
+  let scrapeInProgress = false;
+  let listLoading = false;
+  let listRequest = 0;
   let lastItems = [];
   // NAS 下载代码集（downloading / completed）；30s 服务端缓存，wanted load 时拉一次
   let nasDownloading = new Set();
@@ -81,6 +84,7 @@ export async function initWanted() {
     document.querySelectorAll('#w-status-filter .chip-btn').forEach((btn) => {
       const sv = btn.getAttribute('data-status') || '';
       btn.classList.toggle('active', sv === status);
+      btn.setAttribute('aria-pressed', String(sv === status));
     });
   }
 
@@ -133,10 +137,18 @@ export async function initWanted() {
       card.querySelector('input').checked = on;
     }
   }
+  function selectedOnPage() {
+    return movies.filter(movie => selected.has(movie.code)).map(movie => movie.code);
+  }
   function refreshCount() {
     $('sel-count').textContent = selected.size;
-    $('btn-scrape').disabled = selected.size === 0;
-    // 触屏：选中数 > 0 时把「抓取选中的磁力」置底常驻（CSS 用 has-selection 类判断）
+    const pageCount = listLoading ? null : selectedOnPage().length;
+    $('page-sel-count').textContent = pageCount ?? '…';
+    const hasPageSelection = pageCount !== null && pageCount > 0;
+    $('btn-export').disabled = !hasPageSelection;
+    $('btn-scrape').disabled = !hasPageSelection || scrapeInProgress;
+    $('btn-scrape').textContent = scrapeInProgress ? '抓取中…' : '抓取本页选中项';
+    $('btn-scrape').title = hasPageSelection ? '抓取本页选中影片的磁力' : '本页没有选中影片';
     document.body.classList.toggle('has-selection', selected.size > 0);
     saveSelection();
   }
@@ -266,23 +278,20 @@ export async function initWanted() {
       <div class="card${selected.has(m.code) ? ' selected' : ''}${m.local_exists ? ' local-exists' : ''}${m._status === 'deleted' ? ' is-deleted' : ''}"
            data-code="${esc(m.code)}"
            data-search="${esc((m.code + ' ' + (m.title || '') + ' ' + (m.actors || '')).toLowerCase())}">
-        <input type="checkbox" ${selected.has(m.code) ? 'checked' : ''} tabindex="-1">
-        ${(m.cover || m.cover_url) ? `<img class="cover" src="${esc(m.cover || m.cover_url)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.classList.add('broken')">`
-                  : '<div class="cover"></div>'}
-        ${deletedBadge(m)}
-        ${statusBadge(m)}
-        ${refetchBtnHtml(m)}
-        ${deleteBtnHtml(m)}
-        ${nasBadgeHtml(m)}
-        ${(m.local_samples|0) > 0 ? `<div class="sample-badge" title="本地已下载的 sample 圖片數量">${esc(m.local_samples)} 張樣品</div>` : ''}
+        <input type="checkbox" aria-label="选择 ${esc(m.code)}" ${selected.has(m.code) ? 'checked' : ''}>
+        <div class="cover-frame">${(m.cover || m.cover_url)
+          ? `<img class="cover" src="${esc(m.cover || m.cover_url)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.classList.add('broken')">`
+          : ''}</div>
         <div class="body">
           <div class="code">${esc(m.code)}</div>
           <div class="name">${esc(displayTitle(m))}</div>
           ${m.release_date ? `<div class="meta-line"><span class="icon">📅 ${esc(m.release_date)}</span></div>` : ''}
           ${m.actors ? `<div class="meta-line"><span class="icon">👤 ${esc(m.actors.split(' / ').slice(0, 3).join(' · '))}</span></div>` : ''}
+          <div class="card-badges">${deletedBadge(m)}${statusBadge(m)}${nasBadgeHtml(m)}${(m.local_samples|0) > 0 ? `<div class="sample-badge" title="本地已下载的 sample 圖片數量">${esc(m.local_samples)} 張樣品</div>` : ''}</div>
           <div class="card-links">
             <button class="reviews-btn" type="button" data-code="${esc(m.code)}" data-title="${esc(displayTitle(m))}" title="查看 JAVLibrary 评论（按点赞排序，已过滤广告/纯链接）">💬 评论</button>
             ${m.javbus_url ? `<a href="${esc(m.javbus_url)}" target="_blank" rel="noreferrer">JavBus ↗</a>` : ''}
+            <div class="card-actions">${refetchBtnHtml(m)}${deleteBtnHtml(m)}</div>
           </div>
           ${m.magnet ? `<div class="card-magnet"><button class="r-copy" data-magnet="${esc(m.magnet)}" title="复制磁力链接（wanted refresh 时一并保存，无需再点抓磁力）"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 15-4-4 6.75-6.77a7.59 7.59 0 0 1 11 11L13 22l-4-4 6.39-6.36a2.14 2.14 0 0 0-3-3L6 15"/><path d="m5 8 4 4"/><path d="m12 15 4 4"/></svg>复制</button><button class="r-nas" data-code="${esc(m.code)}" data-magnet="${esc(m.magnet)}" title="直接推送到极空间 NAS（使用 .env 中的 ZSPACE_DOWNLOAD_PATH）"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>NAS</button></div>` : ''}
         </div>
@@ -292,10 +301,11 @@ export async function initWanted() {
   function render() {
     const grid = $('grid');
     if (!movies.length) {
-      const emptyMsg = month
-        ? `${month} 月份无数据，<a href="?" onclick="event.preventDefault(); window.location.search=''">查看全部</a>`
-        : '没有影片数据。点击右上角"🔄 手动刷新"开始抓取';
+      const emptyMsg = (month || q || status)
+        ? '没有符合当前筛选条件的影片。'
+        : '没有影片数据。打开「操作」并选择「手动刷新」。';
       grid.innerHTML = `<div class="empty">${emptyMsg}</div>`;
+      refreshCount();
       return;
     }
     grid.innerHTML = movies.map(cardHtml).join('');
@@ -306,7 +316,6 @@ export async function initWanted() {
         <span class="info">第 ${page} / ${pages} 页 · 共 ${total} 部</span>
         <button id="pg-next" ${page >= pages ? 'disabled' : ''}>下一页</button>
       </div>`;
-    $('total').textContent = total;
     $('pg-prev')?.addEventListener('click', () => { if (page > 1) { page--; load(); } });
     $('pg-next')?.addEventListener('click', () => { if (page < pages) { page++; load(); } });
     refreshCount();
@@ -377,6 +386,11 @@ export async function initWanted() {
 
   /* ---------- 数据加载 ---------- */
   async function load() {
+    const request = ++listRequest;
+    const grid = $('grid');
+    listLoading = true;
+    grid.setAttribute('aria-busy', 'true');
+    refreshCount();
     updateUrl();
     const qs = new URLSearchParams({ page, size });
     if (month) qs.set('month', month);
@@ -400,6 +414,9 @@ export async function initWanted() {
     const nasPromise = loadNasCodes().catch(() => null);  // NAS 失败不阻塞列表渲染
     try {
       const data = await moviesPromise;
+      if (request !== listRequest) return;
+      listLoading = false;
+      grid.removeAttribute('aria-busy');
       movies = data.items || [];
       months = data.months || [];
       missingCount = data.missing_in_remote_count || 0;
@@ -410,11 +427,16 @@ export async function initWanted() {
       updateStatusCounts(data.status_counts);
       render();
     } catch (e) {
-      $('grid').innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`;
+      if (request !== listRequest) return;
+      listLoading = false;
+      grid.removeAttribute('aria-busy');
+      movies = [];
+      grid.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`;
+      refreshCount();
     }
     await nasPromise;  // 等 NAS 拉完 → nasBadgeHtml() 才有数据
     // NAS codes 是异步的（虽然和 movies 并行），重新渲一次让徽章出现
-    if (movies.length && nasConfigured) {
+    if (request === listRequest && movies.length && nasConfigured) {
       // 只重渲有 NAS 徽章的卡片（避免无谓的全表重绘）
       document.querySelectorAll('.card').forEach((el) => {
         const code = (el.dataset.code || '').toUpperCase();
@@ -536,8 +558,27 @@ export async function initWanted() {
   }
 
   /* ---------- 抓取面板（保持兼容）---------- */
-  const openPanel = () => $('panel').classList.add('open');
-  const closePanel = () => $('panel').classList.remove('open');
+  function openPanel() {
+    const panel = $('panel');
+    panel.inert = false;
+    panel.classList.add('open');
+    $('btn-scrape').setAttribute('aria-expanded', 'true');
+    $('btn-close').focus({ preventScroll: true });
+  }
+  function closePanel() {
+    const panel = $('panel');
+    if (!panel.classList.contains('open')) return;
+    if (panel.contains(document.activeElement)) {
+      const scrapeButton = $('btn-scrape');
+      const focusTarget = scrapeButton.disabled
+        ? $('btn-all').closest('details').querySelector('summary')
+        : scrapeButton;
+      focusTarget.focus({ preventScroll: true });
+    }
+    panel.inert = true;
+    panel.classList.remove('open');
+    $('btn-scrape').setAttribute('aria-expanded', 'false');
+  }
 
   function renderJob(job) {
     lastItems = job.items || [];
@@ -580,8 +621,10 @@ export async function initWanted() {
     }
 
     const running = job.status === 'running';
-    $('btn-scrape').disabled = running || selected.size === 0;
-    $('btn-scrape').textContent = running ? '抓取中…' : '抓取选中的磁力';
+    if (running !== scrapeInProgress) {
+      scrapeInProgress = running;
+      refreshCount();
+    }
     // Scrape 进行中禁用「📥 发送到NAS」：避免把上一次 job 的 lastItems 误当作新结果提交
     $('btn-send-zspace').disabled = running || !zspaceStatus || !zspaceStatus.configured;
     return running;
@@ -599,6 +642,8 @@ export async function initWanted() {
       }
     } catch (e) {
       clearInterval(pollTimer); pollTimer = null;
+      scrapeInProgress = false;
+      refreshCount();
       toast('获取任务状态失败：' + e.message);
     }
   }
@@ -608,8 +653,9 @@ export async function initWanted() {
   }
 
   async function startScrape(codes) {
-    if (!codes.length) return toast('请先勾选影片');
-    $('btn-scrape').disabled = true;
+    if (!codes.length || scrapeInProgress) return;
+    scrapeInProgress = true;
+    refreshCount();
     try {
       const res = await fetch('/api/scrape', {
         method: 'POST',
@@ -623,7 +669,8 @@ export async function initWanted() {
       toast(`已提交 ${data.total} 个车牌${skipMsg}`);
       watchJob(data.job_id);
     } catch (e) {
-      $('btn-scrape').disabled = selected.size === 0;
+      scrapeInProgress = false;
+      refreshCount();
       toast('提交失败：' + e.message);
     }
   }
@@ -985,13 +1032,13 @@ export async function initWanted() {
   });
   $('btn-invert').addEventListener('click', () => { visibleCards().forEach((c) => setSelected(c.dataset.code, !selected.has(c.dataset.code))); refreshCount(); });
   $('btn-export').addEventListener('click', () => {
-    if (!selected.size) return toast('请先勾选影片');
-    const codes = movies.filter((m) => selected.has(m.code)).map((m) => m.code);
+    const codes = selectedOnPage();
+    if (!codes.length) return;
     download('selected_codes.txt', codes.join('\n') + '\n');
     toast(`已导出 ${codes.length} 个车牌`);
   });
   $('btn-scrape').addEventListener('click', () => {
-    startScrape(movies.filter((m) => selected.has(m.code)).map((m) => m.code));
+    startScrape(selectedOnPage());
   });
   $('btn-retry').addEventListener('click', () => {
     const codes = lastItems
@@ -1290,33 +1337,17 @@ export async function initWanted() {
     return out;
   }
 
-  // 手动添加车牌：弹窗输入 → 提取多个 → POST /api/wanted/batch-add
-  // （后端单 AsyncDynamicSession 复用给所有车牌；前端只发一次请求）。
-  //
-  // 旧版是串行 N 次 POST /api/wanted/{carid}/javbus，每部启一个新 session
-  // （Chromium 初始化 + Cloudflare 挑战 ≈ 3-5s/部）。N=5 浪费 12-20s 启动开销，
-  // 且 N 次 HTTP 请求让浏览器侧更卡。批量端点让这些开销只发生一次。
-  async function addCodeByPrompt() {
-    const raw = window.prompt(
-      '输入车牌（可多个，任意分隔符）\n' +
-        '例：-START-048 , SSIS-308. TEK-071\n' +
-        '也支持 ipzz907 / start 907 / tek_071 等写法\n' +
-        '单次最多 20 部；超过请分批提交',
-      ''
-    );
-    if (raw === null) return;  // 用户取消
-    const codes = extractCarids(raw);
-    if (!codes.length) {
-      return toast('未识别到任何车牌（需含字母+数字，如 IPZZ-907）', true);
-    }
-    if (codes.length > 20) {
-      return toast(`识别到 ${codes.length} 部，单次最多 20 部；请分批提交`, true);
-    }
-
+  async function addCodes(codes) {
     const btn = $('btn-add-code');
     const orig = btn.textContent;
+    // 进度同时写到工具栏的 #last-refresh：提交对话框后「操作」菜单已经收起，
+    // 只改按钮文字的话，用户看不到抓取正在进行。
+    const statusEl = $('last-refresh');
+    const progressText = `🔍 抓取中… (${codes.length} 部)`;
     btn.disabled = true;
-    btn.textContent = `🔍 抓取中… (${codes.length} 部)`;
+    btn.textContent = progressText;
+    statusEl.textContent = progressText;
+    statusEl.classList.add('is-running');
 
     try {
       const res = await fetch('/api/wanted/batch-add', {
@@ -1328,35 +1359,19 @@ export async function initWanted() {
       if (!res.ok) {
         throw new Error(data.detail || data.error || res.statusText);
       }
-      const summary = data.summary || {};
-      const results = data.results || [];
-
-      // 汇总 toast：成功 / 失败分两条，避免长串塞屏
-      const okResults = results.filter((r) => r.ok);
-      const failedResults = results.filter((r) => !r.ok);
-      if (okResults.length) {
-        const summaryList = okResults
-          .map((x) => `${x.code}${x.created ? ' 🆕' : ''}`)
-          .join(', ');
-        toast(`✅ 成功 ${summary.ok || okResults.length}/${summary.total || codes.length}：${summaryList}`);
+      if (!Array.isArray(data.results)) throw new Error('未收到添加结果');
+      const successful = new Set(data.results.filter(item => item.ok).map(item => item.code));
+      const pending = codes.filter(code => !successful.has(code));
+      const added = codes.length - pending.length;
+      // 仅移除服务端确认成功的编号。全部失败时保留输入格式。
+      if (added) addCodeInput.value = pending.join('\n');
+      if (pending.length) {
+        const reason = data.results.find(item => !item.ok && item.error)?.error;
+        toast(`成功 ${added}/${codes.length}，${pending.length} 部待重试。重新打开「添加车牌」可重试。${reason || ''}`, true);
+      } else {
+        toast(`成功添加 ${added} 部影片`);
       }
-      if (failedResults.length) {
-        const summaryList = failedResults
-          .map((x) => `${x.code}（${x.error || '失败'}）`)
-          .slice(0, 3)  // 最多展示前 3 条避免塞屏
-          .join('；');
-        const more = failedResults.length > 3 ? `；…还有 ${failedResults.length - 3} 条` : '';
-        toast(`❌ 失败 ${failedResults.length}：${summaryList}${more}`, true);
-      }
-      // 全部成功的简短总结（单条 toast 替代上面的长列表）
-      if (okResults.length && !failedResults.length) {
-        // toast 已经在上面发过；这里不重复
-      }
-
-      // 有任意一条成功 → 全表 reload（新车牌按 release_date 排序不一定在第一页，
-      // status chips / months 计数都可能变 → reload 最稳）。
-      // 全部失败 → 不动 grid。
-      if (okResults.length) {
+      if (added) {
         await load();
         await loadMonthsOnly();
         await loadStatusCountsOnly();
@@ -1366,9 +1381,40 @@ export async function initWanted() {
     } finally {
       btn.textContent = orig;
       btn.disabled = false;
+      // 文案已被别的状态（如手动刷新）覆盖时不要清掉它。
+      if (statusEl.textContent === progressText) {
+        statusEl.textContent = '';
+        statusEl.classList.remove('is-running');
+      }
     }
   }
-  $('btn-add-code').addEventListener('click', addCodeByPrompt);
+  const addCodeDialog = $('add-code-dialog');
+  const addCodeInput = $('add-code-input');
+  const addCodeError = $('add-code-error');
+  $('btn-add-code').addEventListener('click', () => {
+    addCodeError.hidden = true;
+    addCodeInput.removeAttribute('aria-invalid');
+    addCodeDialog.showModal();
+  });
+  $('add-code-cancel').addEventListener('click', () => addCodeDialog.close());
+  addCodeDialog.addEventListener('close', () => {
+    $('btn-add-code').closest('details').querySelector('summary').focus();
+  });
+  $('add-code-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const codes = extractCarids(addCodeInput.value);
+    if (!codes.length || codes.length > 20) {
+      addCodeError.textContent = codes.length
+        ? `已识别 ${codes.length} 部，每次最多添加 20 部。`
+        : '请输入至少一个有效车牌，例如 ABC-123。';
+      addCodeError.hidden = false;
+      addCodeInput.setAttribute('aria-invalid', 'true');
+      addCodeInput.focus();
+      return;
+    }
+    addCodeDialog.close();
+    addCodes(codes);
+  });
 
   $('results').addEventListener('click', (e) => {
     const btn = e.target.closest('.r-copy');
