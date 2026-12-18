@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
   <title>影片画廊</title>
   <link rel="stylesheet" href="/static/css/app.css">
@@ -22,7 +22,7 @@
 
   <!-- /wanted 工具栏：月份筛选 + 搜索 + 抓取 + 刷新 -->
   <div class="toolbar" id="toolbar-wanted" style="display:none">
-    <input type="search" id="search" placeholder="搜索车牌或标题…" autocomplete="off">
+    <input type="search" id="search" aria-label="搜索车牌或标题" placeholder="搜索车牌或标题…" autocomplete="off">
     <div class="status-filter" id="w-status-filter" role="group" aria-label="按状态筛选">
       <button class="chip-btn active" data-status="" type="button" title="不过滤状态">全部 <span class="count" data-status-count>—</span></button>
       <button class="chip-btn" data-status="downloading" type="button" title="NAS 正在下载">下载中 <span class="count" data-status-count>—</span></button>
@@ -53,13 +53,15 @@
     <button id="btn-none">清空</button>
     <button id="btn-invert">反选</button>
     <span class="spacer"></span>
-    <span class="count">已选 <b id="sel-count">0</b> / <span id="total">0</span></span>
     <span id="last-refresh" class="last-refresh"></span>
     <button id="btn-refresh" title="抓取 Most Wanted → 合并 → 逐条抓 JavBus 详情">🔄 手动刷新</button>
     <button id="btn-add-code" title="手动输入车牌，去 JAVBus 搜索并加入 wanted 列表（用于补充 Most Wanted 没有的车）">➕ 添加车牌</button>
     <button id="btn-export">导出 code</button>
-    <button id="btn-scrape" class="primary">抓取选中的磁力</button>
-    <button id="btn-nsfw-w" class="nsfw-toggle" type="button" aria-pressed="false" title="关闭时海报模糊显示（默认）">
+    <div class="selection-actions">
+      <span class="count" role="status">已选 <b id="sel-count">0</b> / <span id="total">0</span></span>
+      <button id="btn-scrape" class="primary" disabled>抓取选中的磁力</button>
+    </div>
+    <button id="btn-nsfw-w" class="nsfw-toggle" type="button" aria-label="模糊海报" aria-pressed="false" title="关闭时海报模糊显示（默认）">
       <span class="nsfw-icon" aria-hidden="true">🔞</span>
       <span class="nsfw-label">NSFW 隐藏</span>
     </button>
@@ -67,8 +69,8 @@
 
   <!-- /library 工具栏 -->
   <div class="toolbar" id="toolbar-library" style="display:none">
-    <input type="search" id="lib-search" placeholder="搜索车牌 / 标题 / 演员…" autocomplete="off">
-    <select id="lib-sort" style="padding:7px 11px;background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--text);font:inherit;">
+    <input type="search" id="lib-search" aria-label="搜索车牌、标题或演员" placeholder="搜索车牌 / 标题 / 演员…" autocomplete="off">
+    <select id="lib-sort" aria-label="排序">
       <option value="released" selected>按发售时间</option>
       <option value="carid">按车牌</option>
       <option value="mtime">按修改时间</option>
@@ -95,7 +97,7 @@
     <button id="btn-lib-backfill" title="扫描全库 + 检查缺失 + 从 JAVBus 补齐 NFO / 封面 / 样图（不触碰已有文件）">补齐缺失</button>
     <span class="spacer"></span>
     <span class="count" id="lib-status">—</span>
-    <button id="btn-nsfw-l" class="nsfw-toggle" type="button" aria-pressed="false" title="关闭时海报模糊显示（默认）">
+    <button id="btn-nsfw-l" class="nsfw-toggle" type="button" aria-label="模糊海报" aria-pressed="false" title="关闭时海报模糊显示（默认）">
       <span class="nsfw-icon" aria-hidden="true">🔞</span>
       <span class="nsfw-label">NSFW 隐藏</span>
     </button>
@@ -112,7 +114,7 @@
 <aside id="panel">
   <div class="panel-head">
     <h2>磁力抓取</h2>
-    <button class="icon-btn" id="btn-close" title="收起">×</button>
+    <button class="icon-btn" id="btn-close" title="收起" aria-label="收起">×</button>
   </div>
   <div class="progress-wrap">
     <div class="progress-text">
