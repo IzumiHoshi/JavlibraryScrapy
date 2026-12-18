@@ -14,21 +14,37 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from javlibraryscrapy.cli.update_nas_image_incremental import (  # noqa: E402
+    ContainerSwitch,
+    RemoteResult,
     UpdateError,
+    _container_run_args,
     _create_context_tar,
-    _detect_port_binding,
     _image_repo,
     _local_image_tag,
     _normalize_image_ref,
     _parse_ssh_credentials_text,
+    _port_publish_args,
     _remaining_image_tags,
+    _render_health_check_script,
     _render_overlay_dockerfile,
     _render_switch_script,
+    _restart_policy,
+    _rollback_container,
     _rollback_tag,
     _short_sha,
 )
 
 IMAGE = "ghcr.io/izumihoshi/javlibraryscrapy:latest"
+
+
+def _switch_context(restart_policy: str = "on-failure:4") -> ContainerSwitch:
+    return ContainerSwitch(
+        container="gallery",
+        backup_name="gallery-old-1",
+        old_image_id="sha256:old",
+        target_image="repo:latest",
+        old_restart_policy=restart_policy,
+    )
 
 
 def test_image_repo_and_tags():
@@ -82,38 +98,152 @@ def test_parse_ssh_credentials_file():
         _parse_ssh_credentials_text("only-user\n")
 
 
-def test_detect_port_binding_and_override():
+def test_container_run_args_preserve_non_default_host_config():
+    container = {
+        "HostConfig": {
+            "RestartPolicy": {"Name": "on-failure", "MaximumRetryCount": 7},
+            "ShmSize": 2147483648,
+            "LogConfig": {
+                "Type": "syslog",
+                "Config": {"tag": "gallery", "syslog-address": "udp://loghost:514"},
+            },
+            "NetworkMode": "gallery-net",
+            "PortBindings": {
+                "8000/tcp": [
+                    {"HostIp": "192.168.0.47", "HostPort": "18000"},
+                    {"HostIp": "::", "HostPort": "18000"},
+                ],
+                "9000/udp": [{"HostIp": "", "HostPort": "19000"}],
+                "9999/tcp": [{"HostIp": "", "HostPort": ""}],
+            },
+        }
+    }
+    assert _container_run_args(container) == [
+        "--restart=on-failure:7",
+        "--shm-size=2147483648",
+        "--log-driver=syslog",
+        "--log-opt=syslog-address=udp://loghost:514",
+        "--log-opt=tag=gallery",
+        "--network=gallery-net",
+        "--publish=192.168.0.47:18000:8000/tcp",
+        "--publish=[::]:18000:8000/tcp",
+        "--publish=19000:9000/udp",
+        "--publish=9999/tcp",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("policy", "expected"),
+    [
+        ({}, "no"),
+        ({"Name": "always"}, "always"),
+        ({"Name": "unless-stopped"}, "unless-stopped"),
+        ({"Name": "on-failure", "MaximumRetryCount": 0}, "on-failure"),
+        ({"Name": "on-failure", "MaximumRetryCount": 4}, "on-failure:4"),
+    ],
+)
+def test_restart_policy_preserves_name_and_retry_limit(policy, expected):
+    assert _restart_policy({"HostConfig": {"RestartPolicy": policy}}) == expected
+
+
+def test_port_override_changes_only_application_bindings():
     container = {
         "HostConfig": {
             "PortBindings": {
-                "8000/tcp": [{"HostIp": "192.168.0.47", "HostPort": "18000"}]
+                "8000/tcp": [{"HostIp": "192.168.0.47", "HostPort": "18000"}],
+                "9000/udp": [{"HostIp": "", "HostPort": "19000"}],
             }
         }
     }
-    assert _detect_port_binding(container) == ("192.168.0.47", 18000)
-    assert _detect_port_binding(container, override_host_port=9000) == ("192.168.0.47", 9000)
-    assert _detect_port_binding({}) == ("", 8000)
+    assert _port_publish_args(container, override_host_port=9000) == [
+        "--publish=192.168.0.47:9000:8000/tcp",
+        "--publish=19000:9000/udp",
+    ]
+
+
+def test_unpublished_container_does_not_gain_default_port_mapping():
+    container = {"HostConfig": {"NetworkMode": "bridge", "PortBindings": {}}}
+    assert _port_publish_args(container) == []
+    assert _port_publish_args(container, override_host_port=9000) == [
+        "--publish=9000:8000/tcp"
+    ]
     with pytest.raises(UpdateError, match="--port"):
-        _detect_port_binding(container, override_host_port=0)
+        _port_publish_args(container, override_host_port=0)
+    with pytest.raises(UpdateError, match="--port"):
+        _port_publish_args(container, override_host_port=65536)
 
 
-def test_switch_script_contains_expected_mounts_and_rollback():
+@pytest.mark.parametrize("network_mode", ["host", "none", "container:database"])
+def test_network_modes_without_publishing_reject_port_override(network_mode):
+    container = {
+        "HostConfig": {
+            "NetworkMode": network_mode,
+            "PortBindings": {
+                "8000/tcp": [{"HostIp": "", "HostPort": "18000"}],
+            },
+        }
+    }
+    assert _port_publish_args(container) == []
+    with pytest.raises(UpdateError, match="--port"):
+        _port_publish_args(container, override_host_port=9000)
+
+
+def test_switch_script_uses_inspected_config_and_restores_old_restart_policy():
     script = _render_switch_script(
-        container="gallery",
+        switch=_switch_context(),
         new_image="repo:local-abc1234",
-        target_image="repo:latest",
-        old_image_id="sha256:old",
-        backup_name="gallery-old-1",
         env_file="/tmp/gallery.env",
-        port_arg="8000:8000",
+        run_args=[
+            "--restart=on-failure:4",
+            "--shm-size=2147483648",
+            "--log-driver=syslog",
+            "--log-opt=tag=my gallery",
+            "--publish=18000:8000/tcp",
+        ],
     )
     assert "set -euo pipefail" in script
     assert 'docker tag "$NEW_IMAGE_TAG" "$TARGET_IMAGE"' in script
-    assert "--volumes-from \"$BACKUP_NAME\"" in script
-    assert "--env-file \"$ENV_FILE\"" in script
-    assert "--restart always" in script
+    assert '"${DOCKER_CONFIG_ARGS[@]}"' in script
+    assert "--restart=on-failure:4" in script
+    assert "--shm-size=2147483648" in script
+    assert "--log-driver=syslog" in script
+    assert "'--log-opt=tag=my gallery'" in script
+    assert "--publish=18000:8000/tcp" in script
+    assert "--restart always" not in script
+    assert "--shm-size=1g" not in script
+    assert "--log-driver json-file" not in script
+    assert '--volumes-from "$BACKUP_NAME"' in script
+    assert '--env-file "$ENV_FILE"' in script
+    assert 'docker update --restart="$OLD_RESTART_POLICY" "$BACKUP_NAME"' in script
     assert "ROLLED_BACK" in script
     assert "{{range .Config.Env}}" in script
+
+
+def test_health_check_runs_inside_container_network_namespace():
+    script = _render_health_check_script("gallery", 30)
+    assert "docker exec gallery" in script
+    assert "/app/.venv/bin/python -c" in script
+    assert "http.client" in script
+    assert "127.0.0.1" in script
+    assert "/api/movies" in script
+    assert "curl " not in script
+
+
+class _SuccessfulSsh:
+    def __init__(self):
+        self.commands = []
+
+    def run(self, command, **_kwargs):
+        self.commands.append(command)
+        return RemoteResult(returncode=0, stdout="", stderr="")
+
+
+def test_rollback_restores_original_restart_policy():
+    ssh = _SuccessfulSsh()
+    problems = _rollback_container(ssh, _switch_context("on-failure:4"))
+    assert problems == []
+    assert "docker update --restart=on-failure:4 gallery-old-1" in ssh.commands
+    assert not any("--restart=always" in command for command in ssh.commands)
 
 
 def test_create_context_tar_uses_committed_snapshot_only(tmp_path: Path):
@@ -132,8 +262,16 @@ def test_create_context_tar_uses_committed_snapshot_only(tmp_path: Path):
         check=True,
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
-    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True, text=True)
+    subprocess.run(
+        ["git", "add", "."],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
     subprocess.run(
         [
             "git",
@@ -149,9 +287,13 @@ def test_create_context_tar_uses_committed_snapshot_only(tmp_path: Path):
         check=True,
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
     commit = subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+        ["git", "rev-parse", "HEAD"],
+        cwd=repo,
+        text=True,
+        encoding="utf-8",
     ).strip()
     (repo / "src" / "uncommitted.txt").write_text("should not be packed", encoding="utf-8")
 

@@ -36,7 +36,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NoReturn, Optional, Tuple
 
 from dotenv import load_dotenv
 
@@ -71,6 +71,17 @@ class SshConfig:
     port: int
     user: str
     password: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class ContainerSwitch:
+    """一次容器切换及其回滚所需的稳定上下文。"""
+
+    container: str
+    backup_name: str
+    old_image_id: str
+    target_image: str
+    old_restart_policy: str
 
 
 # --------------------------------------------------------------------------- #
@@ -158,58 +169,125 @@ def _parse_ssh_credentials_text(text: str) -> Tuple[str, str]:
     return lines[0], lines[1]
 
 
-def _detect_port_binding(
-    container: Dict[str, Any],
-    container_port: int = CONTAINER_APP_PORT,
-    override_host_port: Optional[int] = None,
-) -> Tuple[str, int]:
-    """从容器 HostConfig.PortBindings 推断 (HostIp, HostPort)。"""
+def _restart_policy(container: Dict[str, Any]) -> str:
+    """把 inspect 的重启策略转换成 docker run/update 的参数值。"""
     host_config = container.get("HostConfig") or {}
+    policy = host_config.get("RestartPolicy") or {}
+    name = str(policy.get("Name") or "no").strip() or "no"
+    if name != "on-failure":
+        return name
+    try:
+        retries = int(policy.get("MaximumRetryCount") or 0)
+    except (TypeError, ValueError) as exc:
+        raise UpdateError("原容器的 MaximumRetryCount 不是整数") from exc
+    if retries < 0:
+        raise UpdateError("原容器的 MaximumRetryCount 不能为负数")
+    return f"on-failure:{retries}" if retries else "on-failure"
+
+
+def _port_publish_args(
+    container: Dict[str, Any],
+    override_host_port: Optional[int] = None,
+) -> List[str]:
+    """保留全部 PortBindings；没有发布端口时绝不擅自新增映射。"""
+    if override_host_port is not None and not 1 <= override_host_port <= 65535:
+        raise UpdateError("--port 必须在 1 到 65535 之间")
+
+    host_config = container.get("HostConfig") or {}
+    network_mode = str(host_config.get("NetworkMode") or "").strip()
+    network_supports_publish = network_mode not in ("host", "none") and not (
+        network_mode.startswith("container:")
+    )
+    if not network_supports_publish:
+        if override_host_port is not None:
+            raise UpdateError(f"--port 不能用于 {network_mode} 网络模式")
+        return []
+
     bindings = host_config.get("PortBindings") or {}
-    entries = bindings.get(f"{container_port}/tcp") or []
-    host_ip = ""
-    host_port = container_port
-    for entry in entries:
-        if not isinstance(entry, dict):
+    app_port = f"{CONTAINER_APP_PORT}/tcp"
+    override_applied = False
+    args: List[str] = []
+    for container_port in sorted(bindings):
+        entries = bindings[container_port] or []
+        if not isinstance(entries, list):
             continue
-        raw_ip = str(entry.get("HostIp") or "").strip()
-        raw_port = str(entry.get("HostPort") or "").strip()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            host_ip = str(entry.get("HostIp") or "").strip()
+            host_port = str(entry.get("HostPort") or "").strip()
+            if container_port == app_port and override_host_port is not None:
+                host_port = str(override_host_port)
+                override_applied = True
+            if host_ip:
+                if ":" in host_ip and not host_ip.startswith("["):
+                    host_ip = f"[{host_ip}]"
+                published = f"{host_ip}:{host_port}:{container_port}"
+            elif host_port:
+                published = f"{host_port}:{container_port}"
+            else:
+                published = container_port
+            args.append(f"--publish={published}")
+
+    if override_host_port is not None and not override_applied:
+        args.append(f"--publish={override_host_port}:{app_port}")
+    return args
+
+
+def _container_run_args(
+    container: Dict[str, Any],
+    override_host_port: Optional[int] = None,
+) -> List[str]:
+    """从 inspect 结果生成切换时需要保留的 Docker HostConfig 参数。"""
+    host_config = container.get("HostConfig") or {}
+    args = [f"--restart={_restart_policy(container)}"]
+
+    shm_size = host_config.get("ShmSize")
+    if shm_size is not None:
         try:
-            parsed = int(raw_port)
-        except ValueError:
-            continue
-        host_ip = raw_ip
-        host_port = parsed
-        break
-    if override_host_port is not None:
-        if override_host_port <= 0:
-            raise UpdateError("--port 必须是正整数")
-        host_port = override_host_port
-    return host_ip, host_port
+            shm_bytes = int(shm_size)
+        except (TypeError, ValueError) as exc:
+            raise UpdateError("原容器的 ShmSize 不是整数") from exc
+        if shm_bytes < 0:
+            raise UpdateError("原容器的 ShmSize 不能为负数")
+        args.append(f"--shm-size={shm_bytes}")
+
+    log_config = host_config.get("LogConfig") or {}
+    log_driver = str(log_config.get("Type") or "").strip()
+    if log_driver:
+        args.append(f"--log-driver={log_driver}")
+        for key, value in sorted((log_config.get("Config") or {}).items()):
+            args.append(f"--log-opt={key}={value}")
+
+    network_mode = str(host_config.get("NetworkMode") or "").strip()
+    if network_mode and network_mode != "default":
+        args.append(f"--network={network_mode}")
+    args.extend(_port_publish_args(container, override_host_port))
+    return args
 
 
 def _render_switch_script(
     *,
-    container: str,
+    switch: ContainerSwitch,
     new_image: str,
-    target_image: str,
-    old_image_id: str,
-    backup_name: str,
     env_file: str,
-    port_arg: str,
+    run_args: List[str],
 ) -> str:
     q = shlex.quote
     header = "\n".join(
         [
             "#!/usr/bin/env bash",
             "set -euo pipefail",
-            f"CONTAINER={q(container)}",
+            f"CONTAINER={q(switch.container)}",
             f"NEW_IMAGE_TAG={q(new_image)}",
-            f"TARGET_IMAGE={q(target_image)}",
-            f"OLD_IMAGE_ID={q(old_image_id)}",
-            f"BACKUP_NAME={q(backup_name)}",
+            f"TARGET_IMAGE={q(switch.target_image)}",
+            f"OLD_IMAGE_ID={q(switch.old_image_id)}",
+            f"BACKUP_NAME={q(switch.backup_name)}",
+            f"OLD_RESTART_POLICY={q(switch.old_restart_policy)}",
             f"ENV_FILE={q(env_file)}",
-            f"PORT_ARG={q(port_arg)}",
+            "DOCKER_CONFIG_ARGS=(",
+            *(f"  {q(arg)}" for arg in run_args),
+            ")",
             "",
         ]
     )
@@ -234,19 +312,14 @@ docker update --restart=no "$BACKUP_NAME" >/dev/null
 
 if ! NEW_ID=$(docker run -d \
   --name "$CONTAINER" \
-  --restart always \
-  -p "$PORT_ARG" \
-  --shm-size=1g \
-  --log-driver json-file \
-  --log-opt max-file=1 \
-  --log-opt max-size=20m \
+  "${DOCKER_CONFIG_ARGS[@]}" \
   --env-file "$ENV_FILE" \
   --volumes-from "$BACKUP_NAME" \
   "$TARGET_IMAGE"); then
   echo "NEW_CONTAINER_FAILED" >&2
   docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
   docker tag "$OLD_IMAGE_ID" "$TARGET_IMAGE" >/dev/null 2>&1 || true
-  docker update --restart=always "$BACKUP_NAME" >/dev/null 2>&1 || true
+  docker update --restart="$OLD_RESTART_POLICY" "$BACKUP_NAME" >/dev/null 2>&1 || true
   docker rename "$BACKUP_NAME" "$CONTAINER" >/dev/null 2>&1 || true
   docker start "$CONTAINER" >/dev/null 2>&1 || true
   rm -f "$ENV_FILE"
@@ -271,6 +344,7 @@ def _resolve_commit(ref: str, repo_root: Path = REPO_ROOT) -> str:
             cwd=repo_root,
             capture_output=True,
             text=True,
+            encoding="utf-8",
         )
     except FileNotFoundError as exc:
         raise UpdateError("找不到 git 命令，无法生成源码快照") from exc
@@ -290,6 +364,7 @@ def _tracked_dirty(repo_root: Path = REPO_ROOT) -> bool:
             cwd=repo_root,
             capture_output=True,
             text=True,
+            encoding="utf-8",
         )
     except OSError:
         return False
@@ -323,6 +398,7 @@ def _create_context_tar(
             cwd=repo_root,
             capture_output=True,
             text=True,
+            encoding="utf-8",
         )
         if archive.returncode != 0:
             detail = (archive.stderr or archive.stdout).strip()
@@ -609,18 +685,11 @@ def _image_tags(ssh: RemoteSession, image_id: str) -> List[str]:
     return [str(t) for t in tags] if isinstance(tags, list) else []
 
 
-def _rollback_container(
-    ssh: RemoteSession,
-    *,
-    container: str,
-    backup_name: str,
-    old_image_id: str,
-    target_image: str,
-) -> List[str]:
+def _rollback_container(ssh: RemoteSession, switch: ContainerSwitch) -> List[str]:
     """尽力把容器状态恢回旧镜像；返回失败项（空列表表示成功）。"""
     problems: List[str] = []
     backup_exists = ssh.run(
-        f"docker inspect {shlex.quote(backup_name)} >/dev/null 2>&1",
+        f"docker inspect {shlex.quote(switch.backup_name)} >/dev/null 2>&1",
         sudo=True,
         timeout=30,
     ).returncode == 0
@@ -633,45 +702,71 @@ def _rollback_container(
     if backup_exists:
         # 先移除可能残留的新容器，再把备份容器改回原名并启动。
         ssh.run(
-            f"docker rm -f {shlex.quote(container)} >/dev/null 2>&1 || true",
+            f"docker rm -f {shlex.quote(switch.container)} >/dev/null 2>&1 || true",
             sudo=True,
             timeout=60,
         )
         run_step(
             "恢复目标镜像标签",
-            f"docker tag {shlex.quote(old_image_id)} {shlex.quote(target_image)}",
+            f"docker tag {shlex.quote(switch.old_image_id)} "
+            f"{shlex.quote(switch.target_image)}",
         )
         run_step(
             "恢复旧容器重启策略",
-            f"docker update --restart=always {shlex.quote(backup_name)}",
+            f"docker update --restart={shlex.quote(switch.old_restart_policy)} "
+            f"{shlex.quote(switch.backup_name)}",
         )
         run_step(
             "恢复旧容器名称",
-            f"docker rename {shlex.quote(backup_name)} {shlex.quote(container)}",
+            f"docker rename {shlex.quote(switch.backup_name)} "
+            f"{shlex.quote(switch.container)}",
         )
         run_step(
             "启动旧容器",
-            f"docker start {shlex.quote(container)}",
+            f"docker start {shlex.quote(switch.container)}",
         )
         return problems
 
     # 切换还没走到 rename 时，旧容器仍在原名下；确保 latest 指回旧镜像。
     run_step(
         "恢复目标镜像标签",
-        f"docker tag {shlex.quote(old_image_id)} {shlex.quote(target_image)}",
+        f"docker tag {shlex.quote(switch.old_image_id)} "
+        f"{shlex.quote(switch.target_image)}",
     )
     state = ssh.run(
         f"docker inspect --format {shlex.quote('{{.State.Running}}')} "
-        f"{shlex.quote(container)}",
+        f"{shlex.quote(switch.container)}",
         sudo=True,
         timeout=30,
     )
     if state.returncode == 0:
         if state.stdout.strip().lower() != "true":
-            run_step("启动旧容器", f"docker start {shlex.quote(container)}")
+            run_step(
+                "启动旧容器",
+                f"docker start {shlex.quote(switch.container)}",
+            )
     else:
-        problems.append(f"旧容器和备份容器都不存在：{container}")
+        problems.append(f"旧容器和备份容器都不存在：{switch.container}")
     return problems
+
+
+def _rollback_and_raise(
+    ssh: RemoteSession,
+    switch: ContainerSwitch,
+    failure: str,
+) -> NoReturn:
+    """统一报告回滚结果，并抛出对应的更新失败。"""
+    problems = _rollback_container(ssh, switch)
+    if problems:
+        print("✗ 回滚未完全成功：", flush=True)
+        for item in problems:
+            print(f"  - {item}", flush=True)
+        raise UpdateError(
+            f"{failure}且回滚不完整；请检查容器 {switch.container} "
+            f"和备份 {switch.backup_name}"
+        )
+    print("✓ 已回滚到旧容器。", flush=True)
+    raise UpdateError(failure)
 
 
 def _cleanup_remote(
@@ -694,27 +789,45 @@ def _cleanup_remote(
         pass
 
 
-def _wait_http_ok(
-    ssh: RemoteSession,
-    *,
-    host_ip: str,
-    host_port: int,
+def _render_health_check_script(
+    container: str,
     timeout_seconds: int,
-) -> bool:
-    connect_host = host_ip if host_ip and host_ip not in ("0.0.0.0", "::") else "127.0.0.1"
-    if ":" in connect_host and not connect_host.startswith("["):
-        connect_host = f"[{connect_host}]"
-    url = f"http://{connect_host}:{host_port}/api/movies"
-    health = (
+    container_port: int = CONTAINER_APP_PORT,
+) -> str:
+    """在容器自己的网络命名空间里探活，不依赖宿主端口发布方式。"""
+    code = (
+        "import http.client; "
+        f"c=http.client.HTTPConnection('127.0.0.1', {container_port}, timeout=2); "
+        "c.request('GET', '/api/movies'); "
+        "r=c.getresponse(); "
+        "raise SystemExit(0 if r.status == 200 else 1)"
+    )
+    probe = (
+        f"docker exec {shlex.quote(container)} "
+        f"/app/.venv/bin/python -c {shlex.quote(code)} >/dev/null 2>&1"
+    )
+    return (
         "end=$(( $(date +%s) + "
         + str(max(1, timeout_seconds))
         + " )); "
         'while [ "$(date +%s)" -lt "$end" ]; do '
-        + "code=$(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' "
-        + f"--max-time 2 {shlex.quote(url)} || true); "
-        + '[ "$code" = 200 ] && exit 0; sleep 1; done; exit 1'
+        + probe
+        + " && exit 0; sleep 1; done; exit 1"
     )
-    result = ssh.run("bash -c " + shlex.quote(health), sudo=False, timeout=timeout_seconds + 30)
+
+
+def _wait_http_ok(
+    ssh: RemoteSession,
+    *,
+    container: str,
+    timeout_seconds: int,
+) -> bool:
+    health = _render_health_check_script(container, timeout_seconds)
+    result = ssh.run(
+        "bash -c " + shlex.quote(health),
+        sudo=True,
+        timeout=timeout_seconds + 30,
+    )
     return result.returncode == 0
 
 
@@ -790,17 +903,22 @@ def _run(args: argparse.Namespace) -> int:
             raise UpdateError("容器没有 Image 信息")
         old_labels = _image_labels(ssh, old_image_id)
         old_revision = str(old_labels.get(IMAGE_REVISION_LABEL) or "").strip()
-        host_ip, host_port = _detect_port_binding(
-            old_container, CONTAINER_APP_PORT, args.port
-        )
-        published = f"{host_ip or '0.0.0.0'}:{host_port} -> {CONTAINER_APP_PORT}"
+        run_args = _container_run_args(old_container, args.port)
+        published = [
+            arg.removeprefix("--publish=")
+            for arg in run_args
+            if arg.startswith("--publish=")
+        ]
 
         print(
             f"画廊容器：{args.container} "
             f"（当前镜像 {old_image_id[:19]} revision={old_revision[:10] or '未知'}）",
             flush=True,
         )
-        print(f"端口映射：{published}", flush=True)
+        print(
+            "端口映射：" + (", ".join(published) if published else "无宿主端口发布"),
+            flush=True,
+        )
 
         if old_revision == commit and not args.force and not args.base_image:
             print(
@@ -828,6 +946,13 @@ def _run(args: argparse.Namespace) -> int:
         backup_name = (
             f"{args.container}-old-"
             f"{time.strftime('%Y%m%d%H%M%S', time.gmtime())}-{nonce[:4]}"
+        )
+        switch = ContainerSwitch(
+            container=args.container,
+            backup_name=backup_name,
+            old_image_id=old_image_id,
+            target_image=image,
+            old_restart_policy=_restart_policy(old_container),
         )
         created_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         temporary_paths = [remote_tar, remote_ctx, remote_switch, env_file]
@@ -907,19 +1032,11 @@ def _run(args: argparse.Namespace) -> int:
                 _require_ok(tag_result, "创建旧镜像回滚标签")
                 print(f"旧镜像已打回滚标签：{rollback_tag}", flush=True)
 
-            port_arg = (
-                f"{host_ip}:{host_port}:{CONTAINER_APP_PORT}"
-                if host_ip
-                else f"{host_port}:{CONTAINER_APP_PORT}"
-            )
             switch_script = _render_switch_script(
-                container=args.container,
+                switch=switch,
                 new_image=local_tag,
-                target_image=image,
-                old_image_id=old_image_id,
-                backup_name=backup_name,
                 env_file=env_file,
-                port_arg=port_arg,
+                run_args=run_args,
             )
             local_switch = Path(local_tmp.name) / "switch.sh"
             local_switch.write_bytes(switch_script.encode("utf-8"))
@@ -938,23 +1055,7 @@ def _run(args: argparse.Namespace) -> int:
                 if detail:
                     print(detail, flush=True)
                 print("容器切换失败，尝试回滚…", flush=True)
-                problems = _rollback_container(
-                    ssh,
-                    container=args.container,
-                    backup_name=backup_name,
-                    old_image_id=old_image_id,
-                    target_image=image,
-                )
-                if problems:
-                    print("✗ 回滚未完全成功：", flush=True)
-                    for item in problems:
-                        print(f"  - {item}", flush=True)
-                    raise UpdateError(
-                        f"容器切换失败且回滚不完整；请检查容器 {args.container} "
-                        f"和备份 {backup_name}"
-                    )
-                print("✓ 已回滚到旧容器。", flush=True)
-                raise UpdateError("容器切换失败")
+                _rollback_and_raise(ssh, switch, "容器切换失败")
 
             healthy = False
             if args.skip_health_check:
@@ -968,50 +1069,17 @@ def _run(args: argparse.Namespace) -> int:
                     )
                 if not healthy:
                     _print_container_logs(ssh, args.container)
-                    problems = _rollback_container(
-                        ssh,
-                        container=args.container,
-                        backup_name=backup_name,
-                        old_image_id=old_image_id,
-                        target_image=image,
-                    )
-                    if problems:
-                        print("✗ 回滚未完全成功：", flush=True)
-                        for item in problems:
-                            print(f"  - {item}", flush=True)
-                        raise UpdateError(
-                            f"新容器未运行且回滚不完整；请检查容器 {args.container} "
-                            f"和备份 {backup_name}"
-                        )
-                    print("✓ 已回滚到旧容器。", flush=True)
-                    raise UpdateError("新容器未处于运行状态")
+                    _rollback_and_raise(ssh, switch, "新容器未处于运行状态")
                 print("（已跳过 HTTP 健康检查）", flush=True)
             else:
                 healthy = _wait_http_ok(
                     ssh,
-                    host_ip=host_ip,
-                    host_port=host_port,
+                    container=args.container,
                     timeout_seconds=args.health_timeout,
                 )
                 if not healthy:
                     _print_container_logs(ssh, args.container)
-                    problems = _rollback_container(
-                        ssh,
-                        container=args.container,
-                        backup_name=backup_name,
-                        old_image_id=old_image_id,
-                        target_image=image,
-                    )
-                    if problems:
-                        print("✗ 回滚未完全成功：", flush=True)
-                        for item in problems:
-                            print(f"  - {item}", flush=True)
-                        raise UpdateError(
-                            f"新容器健康检查失败且回滚不完整；请检查容器 {args.container} "
-                            f"和备份 {backup_name}"
-                        )
-                    print("✓ 已回滚到旧容器。", flush=True)
-                    raise UpdateError("新容器健康检查失败")
+                    _rollback_and_raise(ssh, switch, "新容器健康检查失败")
 
             if not _wait_container_image(
                 ssh,
@@ -1019,23 +1087,7 @@ def _run(args: argparse.Namespace) -> int:
                 expected_image_id=new_image_id,
             ):
                 _print_container_logs(ssh, args.container)
-                problems = _rollback_container(
-                    ssh,
-                    container=args.container,
-                    backup_name=backup_name,
-                    old_image_id=old_image_id,
-                    target_image=image,
-                )
-                if problems:
-                    print("✗ 回滚未完全成功：", flush=True)
-                    for item in problems:
-                        print(f"  - {item}", flush=True)
-                    raise UpdateError(
-                        f"容器镜像校验失败且回滚不完整；请检查容器 {args.container} "
-                        f"和备份 {backup_name}"
-                    )
-                print("✓ 已回滚到旧容器。", flush=True)
-                raise UpdateError("新容器镜像校验失败")
+                _rollback_and_raise(ssh, switch, "容器镜像校验失败")
 
             remove_result = ssh.run(
                 f"docker rm {shlex.quote(backup_name)}",
