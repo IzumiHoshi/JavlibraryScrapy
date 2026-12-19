@@ -171,7 +171,8 @@ pwsh scripts/Update-NasGalleryImageIncremental.ps1 -BaseImage ghcr.io/izumihoshi
 `javlibraryscrapy-gallery`）、`-Image`（默认 `ghcr.io/izumihoshi/javlibraryscrapy:latest`）、
 `-BaseImage`（默认当前容器镜像，必须是 NAS 本地已有镜像）、`-Port`（默认从容器端口映射推断）、
 `-HealthTimeout`（默认 90）、`-Force`（当前镜像已是目标提交时也重建/切换）、
-`-BuildOnly`（只构建校验、不切换容器）、`-SkipHealthCheck`。
+`-BuildOnly`（只构建校验、不切换容器）、`-SkipHealthCheck`、`-SkipPullTaskCheck`
+（不检查极空间侧是否有进行中的镜像更新任务）。
 
 要求：
 
@@ -179,6 +180,11 @@ pwsh scripts/Update-NasGalleryImageIncremental.ps1 -BaseImage ghcr.io/izumihoshi
 - SSH 凭据优先读 `NAS_SSH_USER / NAS_SSH_PASSWORD`，否则读两行凭据文件（第一行用户名、
   第二行密码），默认 `~/scripts/nas_ssh_pass.txt`，可用 `NAS_SSH_PASSWORD_FILE` 指定；
   `NAS_SSH_HOST` 默认取 `ZSPACE_HOST`（再回退 `192.168.0.47`），`NAS_SSH_PORT` 默认 `18188`。
+- 脚本开始时和切换容器前，会通过极空间 Docker 接口确认 NAS 上没有该镜像进行中的
+  「更新镜像」任务（`Update-NasGalleryImage.ps1` 或 Docker 界面触发）。那种任务在下载
+  完成后会重建容器，与增量切换同时进行会把刚切换好的容器删除。有任务未结束、或无法
+  查询时脚本中止；确认没有后可用 `-SkipPullTaskCheck` 跳过。查询需要 `.env` 的
+  `ZSPACE_HOST / ZSPACE_USER / ZSPACE_PASSWORD`。
 - 脚本需要 `paramiko`；PowerShell 包装层用 `uv run --group deploy` 自动带上。
 - 构建结果是本地镜像 `ghcr.io/izumihoshi/javlibraryscrapy:local-<短sha>`，并切成目标
   `:latest`。旧镜像若没有其它标签，会自动打 `:rollback-<UTC时间>-<旧revision>`；
