@@ -1,0 +1,2 @@
+# Independent of application / scraper dependencies and uv.lock.
+playwright==1.62.0
