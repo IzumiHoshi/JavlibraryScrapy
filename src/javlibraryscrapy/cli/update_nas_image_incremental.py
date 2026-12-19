@@ -1,6 +1,8 @@
 """在 NAS 上增量更新画廊镜像（不重新拉 GHCR 的完整镜像）。
 
 流程：
+0. 通过极空间 Docker 接口确认 NAS 上没有该镜像进行中的「更新镜像」任务
+   （有则中止；``--skip-pull-task-check`` 可跳过这项检查）；
 1. ``git archive`` 打包本地 ``HEAD``（可用 ``--ref`` 指定）的
    ``pyproject.toml / uv.lock / README.md / src / scripts``；
 2. 通过 SSH 上传到 NAS，以当前容器镜像（或用 ``--base-image`` 指定）为基镜像，
@@ -18,11 +20,17 @@
 运行。SSH 凭据优先读 ``NAS_SSH_USER / NAS_SSH_PASSWORD``，否则读凭据文件
 （默认 ``~/scripts/nas_ssh_pass.txt``，第一行用户名，第二行密码；
 可用 ``NAS_SSH_PASSWORD_FILE`` 指定）。需要 NAS 账号有 sudo 权限。
+
+极空间的「更新镜像」任务（``Update-NasGalleryImage.ps1`` 或 Docker 界面触发）在下载
+完成后会重建容器；若在它下载期间做增量切换，任务完成时会把刚切换好的容器删除而
+不重建。所以默认先查询极空间的镜像拉取任务列表，发现同一仓库的任务尚未结束就中止。
+查询使用 ``.env`` 里的 ``ZSPACE_HOST / ZSPACE_USER / ZSPACE_PASSWORD``。
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import logging
 import os
@@ -880,6 +888,84 @@ def _container_running(ssh: RemoteSession, container: str) -> bool:
 # --------------------------------------------------------------------------- #
 # 主流程
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# 极空间侧的镜像更新任务
+# --------------------------------------------------------------------------- #
+def _active_pull_tasks_for(image: str, tasks: List[dict]) -> List[dict]:
+    """``tasks`` 里针对 ``image`` 所在仓库、且尚未结束的镜像拉取 / 更新任务。
+
+    极空间按 ``image_name``（带 tag）记录任务；这里按仓库匹配、忽略 tag，
+    同一仓库任何 tag 的进行中任务都算。
+    """
+    from javlibraryscrapy.cli import update_nas_image as standard  # noqa: PLC0415
+
+    repo = _image_repo(image)
+    return [
+        task
+        for task in tasks
+        if _image_repo(str(task.get("image_name") or "")) == repo
+        and standard._task_is_active(task)
+    ]
+
+
+def _fetch_pull_tasks() -> List[dict]:
+    """登录极空间 Docker 接口，读取镜像拉取任务列表（只发 GET 请求）。"""
+    import httpx  # noqa: PLC0415
+
+    from javlibraryscrapy.cli import update_nas_image as standard  # noqa: PLC0415
+
+    # 必须先于 import NasClient：它在导入时读取 NAS_* 环境变量。
+    standard._load_nas_env()
+    from javlibraryscrapy.server.services.zspace_nas import NasClient  # noqa: PLC0415
+
+    async def _query() -> List[dict]:
+        nas = NasClient()
+        await asyncio.wait_for(nas.login(), timeout=30)
+        async with httpx.AsyncClient(timeout=60, trust_env=False) as http:
+            http.cookies.update(nas._cookies)
+            api = standard.DockerApi(
+                nas=nas,
+                client=http,
+                base=os.environ["NAS_BASE"],
+                deadline=time.monotonic() + 60,
+            )
+            return await api.pull_tasks()
+
+    return list(asyncio.run(_query()))
+
+
+def _assert_no_active_pull_tasks(image: str) -> None:
+    """确认极空间侧没有该镜像进行中的更新任务，否则中止。
+
+    极空间的「更新镜像」任务在下载完成后由 NAS 自己重建容器。如果在它下载期间
+    做了增量切换，任务完成时会把刚切换好的容器删除却不重建
+    （2026-12-18 因此停服约 10 小时）。
+    """
+    from javlibraryscrapy.cli import update_nas_image as standard  # noqa: PLC0415
+
+    try:
+        tasks = _fetch_pull_tasks()
+    except Exception as exc:  # noqa: BLE001 - 查询失败不能当作「没有任务」
+        raise UpdateError(
+            "无法确认 NAS 上是否有进行中的镜像更新任务"
+            f"（{type(exc).__name__}: {_safe_text(exc)}）。"
+            "确认没有后可用 --skip-pull-task-check 跳过这项检查"
+        ) from exc
+    active = _active_pull_tasks_for(image, tasks)
+    if active:
+        detail = "；".join(
+            f"任务 {task.get('id') or '?'}"
+            f"（{_safe_text(standard._task_progress(task) or task.get('status') or '')}）"
+            for task in active
+        )
+        raise UpdateError(
+            f"NAS 上有 {image} 所在仓库的镜像更新任务仍在进行：{detail}。"
+            "请等它完成，或先在极空间 Docker 里取消，再运行增量更新；"
+            "否则任务完成时会把当前容器删除。"
+        )
+    print("✓ NAS 上没有进行中的镜像更新任务", flush=True)
+
+
 def _run(args: argparse.Namespace) -> int:
     image = _normalize_image_ref(args.image)
     commit = _resolve_commit(args.ref)
@@ -894,6 +980,9 @@ def _run(args: argparse.Namespace) -> int:
         )
     print(f"目标提交：{short_sha}（{commit}）", flush=True)
     print("增量镜像只覆盖源码，不执行 uv sync / 安装新依赖。", flush=True)
+
+    if not args.skip_pull_task_check:
+        _assert_no_active_pull_tasks(image)
 
     config = _load_ssh_config()
     with RemoteSession(config) as ssh:
@@ -1009,6 +1098,10 @@ def _run(args: argparse.Namespace) -> int:
             if args.build_only:
                 print("已跳过容器切换（--build-only）。", flush=True)
                 return 0
+
+            # 构建要花几分钟，期间可能有人在极空间触发「更新镜像」；切换前再确认一次。
+            if not args.skip_pull_task_check:
+                _assert_no_active_pull_tasks(image)
 
             old_tags = _image_tags(ssh, old_image_id)
             other_tags = _remaining_image_tags(
@@ -1169,6 +1262,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--skip-health-check",
         action="store_true",
         help="跳过 /api/movies 探活（仍检查容器运行和镜像 ID）",
+    )
+    parser.add_argument(
+        "--skip-pull-task-check",
+        action="store_true",
+        help=(
+            "不检查极空间侧是否有进行中的镜像更新任务"
+            "（默认检查：有则中止；无法查询时也中止）"
+        ),
     )
     return parser
 

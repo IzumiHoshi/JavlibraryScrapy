@@ -18,6 +18,12 @@
     可用 NAS_SSH_PASSWORD_FILE 指定）。NAS_SSH_HOST 默认取 ZSPACE_HOST
     （再回退 192.168.0.47），NAS_SSH_PORT 默认 18188。
 
+    脚本开始时和切换容器前，会通过极空间 Docker 接口确认 NAS 上没有该镜像进行中的
+    「更新镜像」任务（Update-NasGalleryImage.ps1 或 Docker 界面触发）：那种任务在下载
+    完成后会重建容器，与增量切换同时进行会把刚切换好的容器删除。发现有任务未结束、
+    或无法查询时脚本中止；确认没有后可用 -SkipPullTaskCheck 跳过。查询需要 .env 的
+    ZSPACE_HOST / ZSPACE_USER / ZSPACE_PASSWORD。
+
 .PARAMETER Ref
     要打包的 git ref，默认 HEAD。未提交改动不会进入镜像。
 
@@ -44,6 +50,9 @@
 
 .PARAMETER SkipHealthCheck
     跳过 HTTP 探活（仍检查容器运行状态和镜像 ID）。
+
+.PARAMETER SkipPullTaskCheck
+    不检查极空间侧是否有进行中的镜像更新任务（默认检查，有则中止）。
 
 .EXAMPLE
     pwsh scripts/Update-NasGalleryImageIncremental.ps1
@@ -84,7 +93,10 @@ param(
     [switch]$BuildOnly,
 
     [Parameter(Mandatory = $false)]
-    [switch]$SkipHealthCheck
+    [switch]$SkipHealthCheck,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$SkipPullTaskCheck
 )
 
 $ErrorActionPreference = 'Stop'
@@ -105,6 +117,7 @@ if ($Port -gt 0) { $pyArgs += @('--port', "$Port") }
 if ($Force) { $pyArgs += '--force' }
 if ($BuildOnly) { $pyArgs += '--build-only' }
 if ($SkipHealthCheck) { $pyArgs += '--skip-health-check' }
+if ($SkipPullTaskCheck) { $pyArgs += '--skip-pull-task-check' }
 
 Push-Location $ProjectRoot
 $oldPyIoEncoding = $env:PYTHONIOENCODING
