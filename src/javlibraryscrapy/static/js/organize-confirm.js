@@ -72,6 +72,7 @@ export function createOrganizeConfirm({ onResult }) {
   let resolveDecision = null;   // 等待用户决定的 Promise resolver
   let triggerEl = null;         // 本次触发的按钮（焦点恢复用）
   let triggerCode = '';
+  let triggerOrigText = '';     // 触发按钮的原文案（关闭时恢复）
   let busy = false;             // 执行阶段（真实请求在途）
 
   function setDialogBusy(flag) {
@@ -96,6 +97,12 @@ export function createOrganizeConfirm({ onResult }) {
     const el = triggerEl;
     triggerEl = null;
     let target = el && el.isConnected ? el : null;
+    if (target) {
+      // 触发按钮在对话框打开期间是 disabled 的；disabled 元素无法获得焦点，
+      // 必须先恢复可用再 focus（浏览器自己的焦点还原也会因为 disabled 落空）。
+      target.disabled = false;
+      target.textContent = triggerOrigText;
+    }
     if (!target && triggerCode) {
       // 卡片已被 in-place 重渲（整理成功后徽章消失）→ 退回该卡片的复选框，焦点不丢
       target = document.querySelector(
@@ -129,6 +136,7 @@ export function createOrganizeConfirm({ onResult }) {
     triggerEl = trigger || null;
     triggerCode = code;
     const origText = trigger ? trigger.textContent : '';
+    triggerOrigText = origText;
     const url = `/api/wanted/${encodeURIComponent(code)}/organize`;
     setTriggerBusy(true, '⏳ 预览中…');
     try {

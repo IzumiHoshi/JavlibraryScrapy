@@ -355,8 +355,10 @@ class GalleryRegression(unittest.TestCase):
     def test_wanted_job_saving_then_save_failed_retry(self):
         """running → saving（仍进行中）→ done + save_failed：醒目提示、重试保存、汇总常驻。"""
         with self.session(390, touch=True) as (page, mock):
-            self.open_page(page, "wanted")
+            # NAS 配置在页面初始化时读取（loadZspaceStatus），要在 open_page 之前设置，
+            # 否则「发送到NAS」始终按"未配置"禁用
             mock.zspace_status = {"configured": True, "default_download_path": "/pool/dl"}
+            self.open_page(page, "wanted")
             pending = [{"code": "DEMO-001", "status": "pending"}, {"code": "DEMO-002", "status": "pending"}]
             mock.scrape_response = {"job_id": "fixture-1", "total": 2, "scrape_total": 1,
                                     "cached_count": 1, "skipped": ["DEMO-003"]}
@@ -429,6 +431,7 @@ class GalleryRegression(unittest.TestCase):
             # 连续 10 次失败：停止重连并复位按钮（刷新任务在服务端可能仍在跑，用户可重新触发）
             mock.refresh = mock.running_refresh(done=1)
             mock.refresh_failures = 10
+            menu.locator("summary").click()  # 上一次点击「手动刷新」后菜单已自动收起
             with page.expect_response(f"{ORIGIN}/api/wanted/refresh"):
                 page.locator("#btn-refresh").click()
             expect(status).to_have_text("状态未知，重连中…")
