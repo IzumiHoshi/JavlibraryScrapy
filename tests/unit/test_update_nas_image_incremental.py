@@ -13,10 +13,15 @@ _SRC = Path(__file__).resolve().parents[2] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
+import javlibraryscrapy.cli.update_nas_image_incremental as inc
 from javlibraryscrapy.cli.update_nas_image_incremental import (  # noqa: E402
     ContainerSwitch,
     RemoteResult,
+    SshConfig,
     UpdateError,
+    _active_pull_tasks_for,
+    _assert_no_active_pull_tasks,
+    _build_parser,
     _container_run_args,
     _create_context_tar,
     _image_repo,
@@ -310,3 +315,77 @@ def test_create_context_tar_uses_committed_snapshot_only(tmp_path: Path):
         dockerfile = tf.extractfile("Dockerfile").read().decode("utf-8")
     assert "FROM ghcr.io/a/b:base" in dockerfile
     assert "COPY src ./src" in dockerfile
+
+
+def test_active_pull_tasks_match_repository_and_skip_finished_tasks():
+    tasks = [
+        {"id": "1", "image_name": IMAGE, "status": "Downloading"},
+        {"id": "2", "image_name": "ghcr.io/izumihoshi/javlibraryscrapy:sha-abc1234", "status": "Pulling"},
+        {"id": "3", "image_name": IMAGE, "status": "===Pull Completed==="},
+        {"id": "4", "image_name": IMAGE, "status": "Error"},
+        {"id": "5", "image_name": "ghcr.io/izumihoshi/other:latest", "status": "Downloading"},
+        {"id": "6", "image_name": "ghcr.io/izumihoshi/javlibraryscrapy-extra:latest", "status": "Downloading"},
+        {"id": "7", "image_name": "", "status": "Downloading"},
+    ]
+    assert [task["id"] for task in _active_pull_tasks_for(IMAGE, tasks)] == ["1", "2"]
+
+
+def test_pull_task_guard_passes_when_nothing_is_running(monkeypatch, capsys):
+    monkeypatch.setattr(
+        inc,
+        "_fetch_pull_tasks",
+        lambda: [{"id": "3", "image_name": IMAGE, "status": "===Pull Completed==="}],
+    )
+    _assert_no_active_pull_tasks(IMAGE)
+    assert "没有进行中的镜像更新任务" in capsys.readouterr().out
+
+
+def test_pull_task_guard_stops_on_active_task(monkeypatch):
+    monkeypatch.setattr(
+        inc,
+        "_fetch_pull_tasks",
+        lambda: [
+            {"id": "9", "image_name": IMAGE, "status": "Downloading", "progress": "31MB/760MB"}
+        ],
+    )
+    with pytest.raises(UpdateError, match="仍在进行：任务 9（31MB/760MB）"):
+        _assert_no_active_pull_tasks(IMAGE)
+
+
+def test_pull_task_guard_stops_when_query_fails(monkeypatch):
+    def _boom():
+        raise RuntimeError("login failed")
+
+    monkeypatch.setattr(inc, "_fetch_pull_tasks", _boom)
+    with pytest.raises(UpdateError, match="无法确认.*--skip-pull-task-check"):
+        _assert_no_active_pull_tasks(IMAGE)
+
+
+class _AlreadyCurrentSession:
+    """极简 RemoteSession 替身：容器已是目标提交，``_run`` 会在切换前返回。"""
+
+    def __init__(self, _config):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+
+def test_run_checks_pull_tasks_unless_skipped(monkeypatch):
+    checked = []
+    commit = inc._resolve_commit("HEAD")
+    monkeypatch.setattr(inc, "_assert_no_active_pull_tasks", checked.append)
+    monkeypatch.setattr(inc, "_load_ssh_config", lambda: SshConfig("nas", 22, "user", "pw"))
+    monkeypatch.setattr(inc, "RemoteSession", _AlreadyCurrentSession)
+    monkeypatch.setattr(inc, "_inspect_container", lambda ssh, name: {"Image": "sha256:old"})
+    monkeypatch.setattr(
+        inc, "_image_labels", lambda ssh, image_id: {inc.IMAGE_REVISION_LABEL: commit}
+    )
+
+    assert inc._run(_build_parser().parse_args([])) == 0
+    assert checked == [IMAGE]
+    assert inc._run(_build_parser().parse_args(["--skip-pull-task-check"])) == 0
+    assert checked == [IMAGE]

@@ -69,7 +69,8 @@ uv run python -m javlibraryscrapy.cli.fix_nfo_separators --library-root "Z:\\Pri
 pwsh scripts/Update-NasGalleryImage.ps1 [-Image ghcr.io/izumihoshi/javlibraryscrapy:latest] [-Container javlibraryscrapy-gallery] [-Timeout 3600] [-TaskWait 30] [-Port 8000] [-SkipHealthCheck]
 # 网络受限时更新画廊：不拉 GHCR，在 NAS 当前镜像上叠当前 git 源码构建增量镜像并重建容器
 # （通过 SSH 操作，需要 NAS SSH 凭据 + sudo；包装层自动带 `uv run --group deploy`）：
-pwsh scripts/Update-NasGalleryImageIncremental.ps1 [-Ref HEAD] [-Container javlibraryscrapy-gallery] [-Image ghcr.io/izumihoshi/javlibraryscrapy:latest] [-BaseImage <本地镜像>] [-Port 8000] [-HealthTimeout 90] [-Force] [-BuildOnly] [-SkipHealthCheck]
+# 默认先通过极空间接口确认没有进行中的「更新镜像」任务（有则中止），-SkipPullTaskCheck 可跳过
+pwsh scripts/Update-NasGalleryImageIncremental.ps1 [-Ref HEAD] [-Container javlibraryscrapy-gallery] [-Image ghcr.io/izumihoshi/javlibraryscrapy:latest] [-BaseImage <本地镜像>] [-Port 8000] [-HealthTimeout 90] [-Force] [-BuildOnly] [-SkipHealthCheck] [-SkipPullTaskCheck]
 
 # 端到端工作流：移动大视频 → 去除 "@" 前缀 → 抓取
 uv run python -m javlibraryscrapy.cli.workflow <download_path> <intermediate_path> <output_path> [--min-size 500] [--preview]
@@ -197,7 +198,7 @@ uv run python tests/integration/test_gallery_server_library.py # 离线跑画廊
 > - `Start-GalleryServer.ps1` —— FastAPI 画廊的后台启停 / 探活（PID + 端口双定位，日志写到 `output/.gallery_server.log`）。
 > - `Sync-LibraryCoverNames.ps1` —— 把本机 `<carid> <title>-poster.jpg` 等命名复制成 `library_scanner` 识别的标准名。
 > - `Update-NasGalleryImage.ps1` —— 一键登录极空间 NAS，拉取最新镜像、重建画廊容器并探活 `/api/movies`。
-> - `Update-NasGalleryImageIncremental.ps1` —— 通过 SSH 在 NAS 上以当前容器镜像为基镜像叠当前 git 快照，构建本地增量镜像并重建画廊容器（不拉 GHCR；只覆盖代码，不执行 `uv sync`）。依赖 `deploy` 依赖组的 `paramiko`，细节见 `scripts/README.md`。
+> - `Update-NasGalleryImageIncremental.ps1` —— 通过 SSH 在 NAS 上以当前容器镜像为基镜像叠当前 git 快照，构建本地增量镜像并重建画廊容器（不拉 GHCR；只覆盖代码，不执行 `uv sync`）。运行前和切换容器前会确认极空间没有进行中的「更新镜像」任务（那种任务完成时会重建容器），有则中止，`-SkipPullTaskCheck` 可跳过。依赖 `deploy` 依赖组的 `paramiko`，细节见 `scripts/README.md`。
 > - `Move-VideoFiles.ps1` / `Rename-FilesByAtSymbol.ps1` —— 对应早期的 `src/javlibraryscrapy/cli/move_videos.py` / `src/javlibraryscrapy/cli/rename_at_symbol.py`，保留以备旧流程使用。
 
 ### `src/javlibraryscrapy/cli/workflow.py`（权威的端到端流水线）
