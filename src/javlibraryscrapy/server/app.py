@@ -165,7 +165,7 @@ def versioned_static_url(static_dir: Path, rel_path: str) -> str:
 
 def create_app(
     settings: Settings,
-    data_path: Path,
+    data_path: Optional[Path],
     output_dir: Path,
     image_proxy_mode: str = "auto",
     magnets_index: Optional[Path] = None,
@@ -174,7 +174,11 @@ def create_app(
     """构造 FastAPI 应用。
 
     ``magnets_index`` 可显式覆盖 settings.magnets_index；不传则走 settings。
+    ``data_path`` 不传（None）时按 :func:`resolve_wanted_data_path` 解析。
     """
+    # 候选 JSON 只解析一次：GalleryState（旧 /api/movies）与 WantedService
+    # （/api/wanted）必须读同一个文件，否则会出现"页面浏览 A、接口改 B"。
+    data_path = resolve_wanted_data_path(settings, data_path)
     state = create_gallery_state(
         settings,
         data_path=data_path,
@@ -186,14 +190,7 @@ def create_app(
 
     # JAVLibrary 镜像（c99i.com）当前不需要代理；磁力抓取（JavBus）由 GalleryState 用 settings.proxy。
     # 这里的两个 proxy 字段分别控制 wanted pipeline 两阶段的代理使用。
-    # data_path 解析优先级：MOSTWANTED_INDEX > MOSTWANTED_LIBRARY_ROOT/javlibrary_movies.json
-    # > library_index.parent/javlibrary_movies.json（保持旧行为）
-    if settings.mostwanted_index:
-        wanted_data_path = settings.mostwanted_index
-    elif settings.mostwanted_library_root:
-        wanted_data_path = settings.mostwanted_library_root / "javlibrary_movies.json"
-    else:
-        wanted_data_path = settings.library_index.parent / "javlibrary_movies.json"
+    wanted_data_path = data_path
     # 代理分开配：javlibrary 镜像抓取走 proxy_javlibrary_enabled 控制；
     # javbus 详情抓取走 proxy_javbus_enabled 控制（共用 settings.proxy 地址）。
     javlibrary_proxy = (
@@ -282,3 +279,19 @@ def create_app(
     register_routes(app)
 
     return app
+
+
+def resolve_wanted_data_path(settings: Settings, data_path: Optional[Path] = None) -> Path:
+    """wanted JSON 路径的唯一解析点。
+
+    优先级：显式参数（CLI ``--data`` / 测试传入）> ``.env`` 的 ``MOSTWANTED_INDEX``
+    > ``MOSTWANTED_LIBRARY_ROOT/javlibrary_movies.json`` > ``LIBRARY_INDEX`` 同目录
+    的 ``javlibrary_movies.json``（沿用旧的兜底位置）。
+    """
+    if data_path is not None:
+        return Path(data_path).resolve()
+    if settings.mostwanted_index:
+        return Path(settings.mostwanted_index).resolve()
+    if settings.mostwanted_library_root:
+        return (Path(settings.mostwanted_library_root) / "javlibrary_movies.json").resolve()
+    return (Path(settings.library_index).parent / "javlibrary_movies.json").resolve()

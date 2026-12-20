@@ -1,0 +1,394 @@
+"""检视整改（docs/architecture-ux-review.md）的回归测试。
+
+覆盖：
+- LibraryIndex.find_match 只把"版本后缀"当同片，ABC-123 与 ABC-1234 不再互相命中
+- scan_library 根目录不可读 / 遍历出错时上报 errors；GalleryState 扫描出错不替换旧索引
+- WantedService.delete_one 的物理删除边界（未配根目录 / 多目录歧义 / 含视频 → 只标记）
+- 后台刷新与手动写入的三方合并：用户的删除标记、新增条目不会被整表覆盖
+- cleanup_failed_unknown 只清理 JavBus 明确 404 的死条目
+- POST /api/scrape 全部本地已存在 → outcome=no_work（无 job_id）
+- 磁力任务 saving 状态 + 写盘失败后 retry_save_job 不联网补写
+- wanted 数据源的唯一解析优先级
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import httpx
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
+from javlibraryscrapy.library.scanner import (  # noqa: E402
+    LibraryIndex,
+    MovieEntry,
+    ScanStats,
+    save_index,
+    scan_library,
+)
+from javlibraryscrapy.server.app import create_app, resolve_wanted_data_path  # noqa: E402
+from javlibraryscrapy.server.config import Settings  # noqa: E402
+from javlibraryscrapy.server.services import jobs_runner  # noqa: E402
+from javlibraryscrapy.server.services.jobs import ScrapeJob  # noqa: E402
+from javlibraryscrapy.server.services.library import GalleryState  # noqa: E402
+from javlibraryscrapy.server.services.wanted import WantedService  # noqa: E402
+from javlibraryscrapy.server.services.wanted_refresh import (  # noqa: E402
+    cleanup_failed_unknown,
+    merge_disk_changes,
+)
+
+
+def _entry(code: str, folder: str = "", has_video: bool = True) -> MovieEntry:
+    return MovieEntry(carid=code, folder=folder or f"/lib/{code}", has_video=has_video)
+
+
+# --------------------------------------------------------------------------- #
+# 1. 身份匹配
+# --------------------------------------------------------------------------- #
+def test_find_match_separator_rules():
+    idx = LibraryIndex({
+        "ABC-123": _entry("ABC-123"),
+        "ABC-123-C": _entry("ABC-123-C"),
+        "ABC-1234": _entry("ABC-1234"),
+        "IPX-688": _entry("IPX-688"),
+    })
+    assert idx.find_match("ABC-123").carid == "ABC-123"
+    # 版本后缀 ↔ 主版本：同片
+    only_sub = LibraryIndex({"ABC-123-C": _entry("ABC-123-C")})
+    assert only_sub.find_match("ABC-123").carid == "ABC-123-C"
+    assert idx.find_match("ABC-123-CH").carid == "ABC-123-C"
+    # 纯数字前缀：不同片
+    assert LibraryIndex({"ABC-1234": _entry("ABC-1234")}).find_match("ABC-123") is None
+    assert LibraryIndex({"ABC-123": _entry("ABC-123")}).find_match("ABC-1234") is None
+    # 只差分隔符：同片
+    assert idx.find_match("IPX688").carid == "IPX-688"
+    # 没有正片 → find_video_match 不算"本地已有"，find_match 仍能找到元数据
+    meta_only = LibraryIndex({"ABC-123": _entry("ABC-123", has_video=False)})
+    assert meta_only.find_match("ABC-123") is not None
+    assert meta_only.find_video_match("ABC-123") is None
+    print("✅ test_find_match_separator_rules")
+
+
+# --------------------------------------------------------------------------- #
+# 2. 扫描失败不替换旧索引
+# --------------------------------------------------------------------------- #
+def test_scan_library_reports_unreadable_root():
+    with tempfile.TemporaryDirectory() as td:
+        movies, stats = scan_library(Path(td) / "absent")
+        assert movies == {}
+        assert stats.errors and "扫描根目录不可读" in stats.errors[0]
+        # 可读但确实为空：0 条、无错误
+        movies, stats = scan_library(Path(td))
+        assert movies == {} and not stats.errors
+    print("✅ test_scan_library_reports_unreadable_root")
+
+
+def test_run_rescan_keeps_index_when_scan_errors():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        lib_root = root / "lib"
+        (lib_root / "ABC-123 film").mkdir(parents=True)
+        (lib_root / "ABC-123 film" / "ABC-123.mp4").write_bytes(b"x")
+        index_path = root / "library_index.json"
+        movies, stats = scan_library(lib_root)
+        save_index(movies, stats, index_path, lib_root)
+        good = index_path.read_text(encoding="utf-8")
+
+        settings = Settings(library_root=lib_root, library_index=index_path)
+        (root / "wanted.json").write_text("[]", encoding="utf-8")
+        state = GalleryState(
+            data_path=root / "wanted.json",
+            output_dir=root,
+            image_proxy_mode="auto",
+            proxy=None,
+            proxy_javbus_enabled=False,
+            user_agent="x",
+            verify_ssl=False,
+            download_timeout=1,
+            javbus_url="https://www.javbus.com/",
+            library_root=lib_root,
+            library_index_path=index_path,
+        )
+        assert len(state.library_index) == 1
+
+        # 模拟共享盘掉线：扫描返回空 + errors → 旧索引必须原样保留
+        with patch(
+            "javlibraryscrapy.server.services.library.scan_library",
+            return_value=({}, ScanStats(errors=["扫描根目录不可读 /gone: timeout"])),
+        ):
+            state._run_rescan()
+        assert index_path.read_text(encoding="utf-8") == good
+        assert len(state.library_index) == 1
+        assert state.scan_state.error and "已保留原索引" in state.scan_state.error
+        assert state.scan_state.is_running is False
+    print("✅ test_run_rescan_keeps_index_when_scan_errors")
+
+
+# --------------------------------------------------------------------------- #
+# 3. 删除边界
+# --------------------------------------------------------------------------- #
+def _wanted_with_one(tmp: Path) -> tuple[WantedService, Path]:
+    data = tmp / "wanted.json"
+    data.write_text(json.dumps([{"code": "ABF-340", "title": "T", "release_date": "",
+                                 "_bucket": "unknown", "_status": "ready"}]), encoding="utf-8")
+    return WantedService(data_path=data, javlibrary_proxy=None, javbus_proxy=None), data
+
+
+def test_delete_one_without_root_only_marks():
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        svc, data = _wanted_with_one(tmp)
+        # 索引同目录下有一个像素材的文件夹：未配置根目录时绝不能碰它
+        lookalike = tmp / "ABF-340 T"
+        lookalike.mkdir()
+        (lookalike / "poster.jpg").touch()
+        result = svc.delete_one("ABF-340")
+        assert result["record_marked"] is True and result["folder_deleted"] is False
+        assert result["error"] and "未配置" in result["error"]
+        assert lookalike.exists()
+        saved = json.loads(data.read_text(encoding="utf-8"))
+        assert saved[0]["_status"] == "deleted"
+    print("✅ test_delete_one_without_root_only_marks")
+
+
+def test_delete_one_refuses_ambiguous_or_video_folders():
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        mw = tmp / "mw"
+        # 歧义：两个候选目录
+        (mw / "ABF-340 A").mkdir(parents=True)
+        (mw / "ABF-340 B").mkdir()
+        svc, data = _wanted_with_one(tmp)
+        r = svc.delete_one("ABF-340", mw_root=mw)
+        assert r["record_marked"] and not r["folder_deleted"] and "2 个目录" in r["error"]
+        assert (mw / "ABF-340 A").exists() and (mw / "ABF-340 B").exists()
+
+        # 含视频：拒绝（先把另一个候选也挪走，保证唯一匹配）
+        (mw / "ABF-340 A").rename(mw / "ZZZ-000 A")
+        (mw / "ABF-340 B").rename(mw / "ZZZ-001 B")
+        video_dir = mw / "ABF-340 C"
+        video_dir.mkdir()
+        (video_dir / "ABF-340.mp4").write_bytes(b"v")
+        svc, data = _wanted_with_one(tmp)
+        r = svc.delete_one("ABF-340", mw_root=mw)
+        assert r["record_marked"] and not r["folder_deleted"] and "含视频" in r["error"]
+        assert (video_dir / "ABF-340.mp4").exists()
+
+        # 唯一且无视频：才真删
+        video_dir.rename(mw / "QQQ-111 C")
+        clean = mw / "ABF-340 D"
+        clean.mkdir()
+        (clean / "poster.jpg").touch()
+        svc, data = _wanted_with_one(tmp)
+        r = svc.delete_one("ABF-340", mw_root=mw)
+        assert r["folder_deleted"] is True and not clean.exists()
+        saved = json.loads(data.read_text(encoding="utf-8"))
+        assert saved[0]["_status"] == "deleted" and saved[0]["_deleted_folder"] == "ABF-340 D"
+
+        # remove_assets=False：只标记
+        svc, data = _wanted_with_one(tmp)
+        keep = mw / "ABF-340 E"
+        keep.mkdir()
+        r = svc.delete_one("ABF-340", mw_root=mw, remove_assets=False)
+        assert r["record_marked"] and not r["folder_deleted"] and keep.exists()
+    print("✅ test_delete_one_refuses_ambiguous_or_video_folders")
+
+
+# --------------------------------------------------------------------------- #
+# 4. 三方合并
+# --------------------------------------------------------------------------- #
+def test_merge_disk_changes_keeps_user_deletion_and_new_entries():
+    with tempfile.TemporaryDirectory() as td:
+        data = Path(td) / "wanted.json"
+        base = [
+            {"code": "AAA-001", "release_date": "", "_status": "pending"},
+            {"code": "BBB-002", "release_date": "", "_status": "pending"},
+        ]
+        # 磁盘：用户在刷新期间删除了 AAA-001，并手动添加了 CCC-003
+        disk = [
+            {"code": "AAA-001", "release_date": "", "_status": "deleted", "_deleted_at": "x"},
+            {"code": "BBB-002", "release_date": "", "_status": "pending"},
+            {"code": "CCC-003", "release_date": "2026-01-02", "_status": "ready"},
+        ]
+        data.write_text(json.dumps(disk), encoding="utf-8")
+        # 刷新线程手里的版本：AAA 被抓到了日期（ready），BBB 抓失败
+        target = [
+            {"code": "AAA-001", "release_date": "2026-01-01", "_bucket": "2026-01", "_status": "ready"},
+            {"code": "BBB-002", "release_date": "", "_bucket": "unknown", "_status": "failed"},
+        ]
+        merged = merge_disk_changes(target, base, data)
+        by = {e["code"]: e for e in target}
+        assert by["AAA-001"]["_status"] == "deleted", "用户的删除标记优先于后台刷新"
+        assert by["CCC-003"]["release_date"] == "2026-01-02", "刷新期间手动新增的条目要保留"
+        assert by["BBB-002"]["_status"] == "failed", "磁盘未变的条目用刷新结果"
+        assert merged >= 2
+    print("✅ test_merge_disk_changes_keeps_user_deletion_and_new_entries")
+
+
+def test_service_commit_refuses_to_overwrite_corrupt_file():
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        data = tmp / "wanted.json"
+        data.write_text("{not json", encoding="utf-8")
+        svc = WantedService(data_path=data, javlibrary_proxy=None, javbus_proxy=None)
+        result = svc.delete_one("ABF-340")
+        assert result["record_marked"] is False and "拒绝" in result["error"]
+        assert data.read_text(encoding="utf-8") == "{not json"
+    print("✅ test_service_commit_refuses_to_overwrite_corrupt_file")
+
+
+# --------------------------------------------------------------------------- #
+# 5. 死条目清理口径
+# --------------------------------------------------------------------------- #
+def test_cleanup_failed_unknown_only_not_found():
+    local = [
+        {"code": "A-1", "_status": "failed", "_bucket": "unknown", "_fail_kind": "not_found"},
+        {"code": "B-2", "_status": "failed", "_bucket": "unknown", "_fail_kind": "transient"},
+        {"code": "C-3", "_status": "failed", "_bucket": "unknown"},  # 旧数据，没有 fail_kind → 不清
+        {"code": "D-4", "_status": "failed", "_bucket": "unknown", "_fail_kind": "not_found",
+         "missing_in_remote": True},
+        {"code": "E-5", "_status": "ready", "_bucket": "unknown"},
+    ]
+    removed = cleanup_failed_unknown(local)
+    assert removed == 1 and [e["code"] for e in local] == ["B-2", "C-3", "D-4", "E-5"]
+    print("✅ test_cleanup_failed_unknown_only_not_found")
+
+
+# --------------------------------------------------------------------------- #
+# 6. /api/scrape no_work + 任务 saving / 重试保存
+# --------------------------------------------------------------------------- #
+def _make_app(tmp: Path, **settings_over):
+    data_path = tmp / "wanted.json"
+    data_path.write_text(json.dumps([
+        {"code": "ABC-123", "title": "owned", "release_date": "2026-01-01",
+         "_bucket": "2026-01", "_status": "ready"},
+        {"code": "META-001", "title": "meta only", "release_date": "2026-01-02",
+         "_bucket": "2026-01", "_status": "ready"},
+    ]), encoding="utf-8")
+    lib_root = tmp / "lib"
+    (lib_root / "ABC-123 film").mkdir(parents=True)
+    (lib_root / "ABC-123 film" / "ABC-123.mp4").write_bytes(b"x")
+    # 只有海报 + 样图的目录：会进索引，但没有正片 → 不算"本地已有"
+    meta_dir = lib_root / "META-001 only"
+    meta_dir.mkdir()
+    (meta_dir / "poster.jpg").touch()
+    (meta_dir / "sample_001.jpg").touch()
+    index_path = tmp / "library_index.json"
+    movies, stats = scan_library(lib_root)
+    save_index(movies, stats, index_path, lib_root)
+    settings = Settings(
+        zspace_enabled=False,
+        library_root=lib_root,
+        library_index=index_path,
+        magnets_index=tmp / "magnets.json",
+        **settings_over,
+    )
+    return create_app(
+        settings=settings,
+        data_path=data_path,
+        output_dir=tmp,
+        magnets_index=tmp / "magnets.json",
+        no_rescan_on_startup=True,
+    )
+
+
+def _async(method: str, app, url: str, **kwargs) -> httpx.Response:
+    transport = httpx.ASGITransport(app=app)
+
+    async def _do() -> httpx.Response:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            return await client.request(method, url, **kwargs)
+
+    return asyncio.run(_do())
+
+
+def test_scrape_all_local_returns_no_work():
+    with tempfile.TemporaryDirectory() as td:
+        app = _make_app(Path(td))
+        # 列表：local_exists 只认有正片的目录；纯素材目录用 local_meta_only 区分
+        res = _async("GET", app, "/api/wanted")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["nas_status"] == "not_configured"
+        by_code = {i["code"]: i for i in body["items"]}
+        assert by_code["ABC-123"]["local_exists"] is True
+        assert by_code["META-001"]["local_exists"] is False
+        assert by_code["META-001"]["local_meta_only"] is True
+        assert body["status_counts"]["organized"] == 1
+        res = _async("POST", app, "/api/scrape", json={"codes": ["ABC-123"]})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["outcome"] == "no_work" and "job_id" not in body
+        assert body["skipped"] == ["ABC-123"]
+        # 版本后缀（本地只有 ABC-123）也视为本地已有；ABC-1234 与「纯素材目录」META-001
+        # 都不算本地已有 → 真正起任务（crawl_and_process 打桩：单测不联网）
+        with patch.object(jobs_runner.MagnetSpider, "crawl_and_process", new_callable=AsyncMock):
+            res = _async("POST", app, "/api/scrape", json={"codes": ["ABC-123-C", "ABC-1234", "META-001"]})
+            body = res.json()
+            assert body["outcome"] == "started" and body["skipped"] == ["ABC-123-C"]
+            assert body["job_id"] and body["scrape_total"] == 2
+            # 409 用可读的 detail；提交非法车牌 → 400 + detail
+            res = _async("POST", app, "/api/scrape", json={"codes": ["bad code!"]})
+            assert res.status_code == 400 and res.json()["detail"]
+    print("✅ test_scrape_all_local_returns_no_work")
+
+
+def test_job_save_failure_then_retry_save_without_network():
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        magnets = tmp / "magnets.json"
+        job = ScrapeJob("job1", ["ABC-123"])
+        job.skipped = ["LOC-001"]
+        job.extra_cached = [{"code": "CAC-001", "status": "ok", "title": "t",
+                             "magnet": "magnet:?xt=urn:btih:CAC", "release_date": "", "actors": ""}]
+        with patch.object(jobs_runner.MagnetSpider, "crawl_and_process", new_callable=AsyncMock), \
+             patch.object(jobs_runner, "write_job_outputs", side_effect=OSError("disk full")):
+            jobs_runner.run_scrape_job(job, magnets, None)
+        assert job.status == "error" and job.save_failed is True
+        assert job.error and "写入结果文件失败" in job.error
+        assert job.snapshot()["save_failed"] is True
+        assert not magnets.exists()
+
+        # 补写：不联网（crawl_and_process 未再被调用），文件落盘，状态恢复 done
+        snap = jobs_runner.retry_save_job(job, magnets, "https://www.javbus.com/")
+        assert snap["status"] == "done" and snap["save_failed"] is False
+        payload = json.loads(magnets.read_text(encoding="utf-8"))
+        codes = sorted(i["code"] for i in payload["items"])
+        assert codes == ["ABC-123", "CAC-001", "LOC-001"]
+        links = (tmp / "magnets_links.txt").read_text(encoding="utf-8").split()
+        assert links == ["magnet:?xt=urn:btih:CAC"], "local_skip / 无磁力项不进链接文件"
+    print("✅ test_job_save_failure_then_retry_save_without_network")
+
+
+def test_resolve_wanted_data_path_precedence():
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        s = Settings(mostwanted_index=tmp / "env.json", mostwanted_library_root=tmp / "mw",
+                     library_index=tmp / "idx" / "library_index.json")
+        assert resolve_wanted_data_path(s, tmp / "explicit.json") == (tmp / "explicit.json").resolve()
+        assert resolve_wanted_data_path(s) == (tmp / "env.json").resolve()
+        s.mostwanted_index = None
+        assert resolve_wanted_data_path(s) == (tmp / "mw" / "javlibrary_movies.json").resolve()
+        s.mostwanted_library_root = None
+        assert resolve_wanted_data_path(s) == (tmp / "idx" / "javlibrary_movies.json").resolve()
+    print("✅ test_resolve_wanted_data_path_precedence")
+
+
+if __name__ == "__main__":
+    test_find_match_separator_rules()
+    test_scan_library_reports_unreadable_root()
+    test_run_rescan_keeps_index_when_scan_errors()
+    test_delete_one_without_root_only_marks()
+    test_delete_one_refuses_ambiguous_or_video_folders()
+    test_merge_disk_changes_keeps_user_deletion_and_new_entries()
+    test_service_commit_refuses_to_overwrite_corrupt_file()
+    test_cleanup_failed_unknown_only_not_found()
+    test_scrape_all_local_returns_no_work()
+    test_job_save_failure_then_retry_save_without_network()
+    test_resolve_wanted_data_path_precedence()

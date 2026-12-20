@@ -41,32 +41,86 @@ def ensure_dir(path: Path) -> bool:
         return False
 
 
-def move_large_file(src: Path, dst_dir: Path, file_index: int, total: int) -> bool:
-    """使用 robocopy 移动大文件，Move-Item 移动小文件"""
+def move_large_file(
+    src: Path,
+    dst_dir: Path,
+    file_index: int,
+    total: int,
+    *,
+    dst: Path | None = None,
+) -> bool:
+    """使用 robocopy 移动大文件，Move-Item 移动小文件。
+
+    ``dst`` 是**完整目标路径**（含文件名）。用户在冲突提示里选了"重命名后移动"
+    时必须传入，否则会按源文件名落到 ``dst_dir``、覆盖原目标（历史 bug）。
+    robocopy 不支持改名，所以大文件先按原名搬到独立的临时子目录，再无覆盖地
+    改成 ``dst``。
+    """
     file_size_mb = src.stat().st_size / (1024 * 1024)
     percent = int((file_index / total) * 100)
     logger.info(f"[{file_index}/{total}] 移动: {src.name} ({file_size_mb:.2f} MB) - {percent}%")
+    target = dst if dst is not None else dst_dir / src.name
+    created_target = False  # 本次调用是否已创建目标（失败时只清理自己写的半截文件）
 
     try:
+        if target.exists():
+            logger.error(f"目标已存在，拒绝覆盖: {target}")
+            return False
         if file_size_mb >= MIN_ROBOCOPY_SIZE_MB:
+            # robocopy 只能"搬进目录"不能改名：需要改名时先搬到同级临时目录，
+            # 成功后再 rename 到目标；临时目录名带唯一后缀，避免与用户目录撞名。
+            needs_rename = target.name != src.name
+            robocopy_dst = dst_dir / f".movetmp_{os.getpid()}_{file_index}" if needs_rename else dst_dir
             robocopy_cmd = [
                 "robocopy",
                 str(src.parent),
-                str(dst_dir),
+                str(robocopy_dst),
                 str(src.name),
                 "/MOV", "/Y", "/NP", "/NFL", "/NDL", "/NJH", "/NJS",
             ]
             result = subprocess.run(robocopy_cmd, capture_output=True, text=True)
-            if result.returncode <= 7:
-                return True
-            logger.error(f"robocopy 返回码: {result.returncode}")
-            return False
+            if result.returncode > 7:
+                logger.error(f"robocopy 返回码: {result.returncode}")
+                _remove_dir_if_empty(robocopy_dst)
+                return False
+            if needs_rename:
+                try:
+                    if target.exists():
+                        raise FileExistsError(f"目标已被占用: {target}")
+                    (robocopy_dst / src.name).rename(target)
+                except OSError as e:
+                    logger.error(f"改名失败，文件已保留在临时目录 {robocopy_dst}: {e}")
+                    return False
+                finally:
+                    _remove_dir_if_empty(robocopy_dst)
+            return True
         else:
-            shutil.move(str(src), str(dst_dir / src.name))
+            # shutil.move 在目标已存在时会覆盖；改用独占创建（xb）+ 复制流，
+            # 复制完成后再删源，中途失败源文件完好。
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(target, "xb") as out:
+                created_target = True
+                with open(src, "rb") as inp:
+                    shutil.copyfileobj(inp, out)
+            shutil.copystat(src, target)
+            src.unlink()
             return True
     except Exception as e:
-        logger.error(f"移动失败 {src.name}: {e}")
+        logger.error(f"移动失败 {src.name}: {e}（源文件保留）")
+        if created_target:
+            # 清掉自己写的半截目标，避免下次被当成"已存在"而跳过
+            try:
+                target.unlink()  # 清掉半截目标，避免下次被当成"已存在"
+            except OSError:
+                pass
         return False
+
+
+def _remove_dir_if_empty(path: Path) -> None:
+    try:
+        path.rmdir()
+    except OSError:
+        pass
 
 
 def resolve_conflict(filename: str, dst_dir: Path, src_path: Path) -> Path | None:
@@ -132,7 +186,7 @@ def main():
                 continue
             dst = resolved
 
-        if move_large_file(src, args.destination_path, i, len(files)):
+        if move_large_file(src, args.destination_path, i, len(files), dst=dst):
             success += 1
         else:
             error += 1

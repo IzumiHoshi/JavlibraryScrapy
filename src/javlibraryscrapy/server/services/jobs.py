@@ -33,8 +33,12 @@ class ScrapeJob:
     def __init__(self, job_id: str, codes: List[str]):
         self.id = job_id
         self.codes = codes
-        self.status = "running"  # running | done | error
+        # running → saving → done | error。saving 仍是"进行中"：结果还没落盘，
+        # 前端要继续轮询、互斥锁也不能提前释放。
+        self.status = "running"
         self.error: Optional[str] = None
+        # 抓取完成但结果文件写盘失败：items 仍在内存里，可 POST /api/job/{id}/save 重试
+        self.save_failed: bool = False
         self.started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self.outputs: Dict[str, str] = {}
         self.logs: Deque[str] = deque(maxlen=MAX_LOG_LINES)
@@ -105,6 +109,7 @@ class ScrapeJob:
             "items": items,
             "logs": logs,
             "outputs": dict(self.outputs),
+            "save_failed": bool(self.save_failed),
         }
 
 

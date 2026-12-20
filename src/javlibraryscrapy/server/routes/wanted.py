@@ -399,15 +399,23 @@ def register(app: FastAPI) -> None:
                 "会拒绝执行（403）"
             ),
         ),
+        remove_assets: bool = Query(
+            default=True,
+            description="是否同时删除 MOSTWANTED_LIBRARY_ROOT 下的素材目录；false 时只标记删除",
+        ),
     ) -> Dict[str, Any]:
         """删除 wanted 单部：递归删除 ``<MOSTWANTED_LIBRARY_ROOT>/<CARID> <title>/``
         并在 wanted JSON 中标 ``_status="deleted"``。
 
         行为：
           - 必须传 ``?confirm=true``，否则 403 拒绝（防爬虫 / 误触）
+          - **先落盘删除标记，再清理目录**（标记成功与否见 ``record_marked``）
+          - 只清理 ``MOSTWANTED_LIBRARY_ROOT`` 下**唯一**匹配且**不含视频**的目录；
+            匹配多个 / 含视频 / 未配置根目录 → 只标记，``error`` 说明原因
           - 找不到 folder → 不报错，仍标 ``_status="deleted"``（用户的意图明确）
           - folder 删除失败（NAS 离线 / 权限）→ JSON 仍标 deleted，但
             ``folder_deleted=false``，响应带 error 字段供前端 toast 显示
+          - ``?remove_assets=false`` → 只标记，不碰磁盘
 
         返回 :meth:`WantedService.delete_one` 的 dict，可直接 jsonify。
         """
@@ -442,6 +450,7 @@ def register(app: FastAPI) -> None:
                 wanted.delete_one,
                 carid_norm,
                 mw_root=Path(mw_root) if mw_root else None,
+                remove_assets=remove_assets,
             )
         )
         logger.info(
@@ -631,17 +640,22 @@ def register(app: FastAPI) -> None:
         # 拉 NAS 下载代码集（30s 服务端缓存）。失败时降级为空集——
         # 这种情况下所有 wanted 都会归入 "none"，status_filter 失效，
         # 但页面其它功能（月份/搜索）照常工作。
+        # nas_status 让前端区分「未配置」「拿到数据」「NAS 离线」：离线时提示
+        # 标记可能不准，而不是把"查不到"伪装成"没有任务"。
         nas_downloading: set = set()
         nas_completed: set = set()
         nas_downloading_progress: dict = {}
+        nas_status = "ok"
         # 跟 /api/zspace/* 路由共用同一个懒加载单例。直接 getattr 会
         # 错过首次访问的初始化（app.state.zspace 在首个 /api/zspace/*
         # 请求时才被创建），导致 wanted 列表上的 status_filter 永远是空集。
         # 客户端创建放在 try 外：配置存储缺失属于编程错误，应直接暴露 500；
         # 只有「拉取 NAS 数据失败」才降级为空集。否则 except 会引用未绑定的
         # zspace_client，把 500 变成 UnboundLocalError。
-        from .zspace import _get_or_create_client
+        from .zspace import _DummyZSpaceClient, _get_or_create_client
         zspace_client = _get_or_create_client(request)
+        if isinstance(zspace_client, _DummyZSpaceClient):
+            nas_status = "not_configured"
         try:
             # get_download_codes() 返回 DownloadCodes（NamedTuple），按字段名取，
             # 不再依赖位置/元数。历史 bug：它从 3 元扩到 5 元时，这里仍按 3 元
@@ -652,6 +666,8 @@ def register(app: FastAPI) -> None:
             nas_completed = codes.completed
             nas_downloading_progress = codes.progress
         except Exception as e:  # noqa: BLE001
+            if nas_status == "ok":
+                nas_status = "unavailable"
             # NAS 长时间离线时 wanted 页每次 load() 都会失败，告警按请求量
             # 刷屏会盖掉真正有用的告警 —— 同一故障窗口只记一次（去重在客户端）。
             zspace_client.warn_failure_once(
@@ -660,19 +676,18 @@ def register(app: FastAPI) -> None:
                 f"状态筛选降级为空集（下载中/已下载 计数将为 0）",
             )
 
-        # local_exists set（O(N)，in-memory library_index 扫描）。
-        # 整理完的车牌 → 走 LibraryIndex.find_match 双向前缀匹配，
-        # 兼容车牌 + 不同子编码前缀。
-        local_exists_by_code: set = set()
-        lib_index = getattr(gallery, "library_index", None)
-        if lib_index is not None and hasattr(lib_index, "items"):
-            try:
-                # LibraryIndex 是 dict-like（key=code → MovieEntry），直接迭代
-                local_exists_by_code = {
-                    code.upper() for code in lib_index.keys()
-                }
-            except Exception:  # noqa: BLE001
-                local_exists_by_code = set()
+        # 「本地已有」统一走 LibraryIndex.find_video_match：忽略分隔符 / 版本后缀
+        # 算同一部，且**必须有正片**。筛选、计数、卡片徽章、抓取跳过都用它，
+        # 不会出现"筛选说没有、徽章说已整理、提交时又被跳过"。
+        def _is_local(code: str) -> bool:
+            idx = getattr(gallery, "library_index", None)
+            return bool(idx and idx.find_video_match(code))
+
+        def _meta_only(code: str) -> bool:
+            """本地库只有该车牌的元数据（海报 / NFO），没有正片。"""
+            idx = getattr(gallery, "library_index", None)
+            m = idx.find_match(code) if idx else None
+            return m is not None and not m.has_video
 
         result = wanted.list(
             month=month,
@@ -683,8 +698,9 @@ def register(app: FastAPI) -> None:
             status_filter=status,
             nas_downloading=nas_downloading,
             nas_completed=nas_completed,
-            local_exists_by_code=local_exists_by_code,
+            is_local=_is_local,
         )
+        result["nas_status"] = nas_status
 
         # 把 NAS 下载进度附加到每张卡（仅 downloading 的车有；其它车缺省 None）
         # 前端 nasBadgeHtml 据此决定是否画进度条
@@ -727,11 +743,8 @@ def register(app: FastAPI) -> None:
                     proxied_url(item.get("cover_url") or item.get("cover"), gallery),
                 ),
                 "local_samples": counts.get((item.get("code") or "").upper(), 0),
-                "local_exists": (
-                    lib_index.find_match(code) is not None
-                    if lib_index is not None and hasattr(lib_index, "find_match")
-                    else None
-                ),
+                "local_exists": _is_local(code),
+                "local_meta_only": (not _is_local(code)) and _meta_only(code),
             }
             for item, code in zip(
                 result.get("items", []),

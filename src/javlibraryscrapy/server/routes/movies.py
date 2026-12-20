@@ -1,4 +1,8 @@
-"""GET /api/movies —— 影片列表（含本地库匹配与封面代理 URL 改写）。"""
+"""GET /api/movies —— 影片列表（含本地库匹配与封面代理 URL 改写）。
+
+兼容接口：数据源与 /api/wanted 共用同一个 wanted JSON（见 app.create_app 的
+路径解析），这里只做字段转换。
+"""
 
 from __future__ import annotations
 
@@ -17,7 +21,7 @@ def register(app: FastAPI) -> None:
         out_movies = []
         for m in state.movies:
             cover = proxied_url(m.get("cover_url"), state)
-            lib_match = idx.find_match(m["code"]) if idx else None
+            lib_match = idx.find_video_match(m["code"]) if idx else None
             out_movies.append(
                 {
                     **m,
@@ -33,6 +37,6 @@ def register(app: FastAPI) -> None:
             "movies": out_movies,
             "source": str(state.data_path),
             "output_dir": str(state.output_dir),
-            "active_job": job.id if job and job.status == "running" else None,
+            "active_job": job.id if job and job.status in ("running", "saving") else None,
             "library_configured": state.library_root is not None,
         }

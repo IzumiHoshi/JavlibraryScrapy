@@ -18,6 +18,7 @@ P2 优化：
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import shutil
@@ -25,7 +26,7 @@ import threading
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 if TYPE_CHECKING:
     from .sample_cache import SampleCountCache
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
 from .wanted_refresh import (
     WantedRefreshJob,
     _bucket_for_release_date,
+    commit_wanted_changes,
     new_job,
     refresh_wanted,
 )
@@ -74,6 +76,7 @@ def _status_of(
     nas_downloading: set,
     nas_completed: set,
     local_exists_by_code: set,
+    is_local: Optional[Callable[[str], bool]] = None,
 ) -> str:
     """判定 wanted 单部的状态（优先级：deleted > downloading > organized > downloaded > none）。
 
@@ -83,6 +86,10 @@ def _status_of(
     ``nas_downloading`` / ``nas_completed`` 是从 zspace 服务来的 car id 集合
     （大写）；``local_exists_by_code`` 是 gallery.library_index 命中的 car id 集合
     （大写）。wanted 服务本身不直接读这些，由 route 层负责查询后传进来。
+
+    ``is_local``：可选的判定函数（``code -> 本地库是否有正片``）。传入时优先于
+    ``local_exists_by_code``，这样列表筛选 / 计数和卡片徽章可以用**同一个**
+    匹配规则（含版本后缀、且要求有正片），不会出现"筛选说没有、徽章说已整理"。
     """
     code = (movie.get("code") or "").upper()
     if not code:
@@ -92,11 +99,25 @@ def _status_of(
         return "deleted"
     if code in nas_downloading:
         return "downloading"
-    if code in local_exists_by_code:
+    local = is_local(code) if is_local is not None else (code in local_exists_by_code)
+    if local:
         return "organized"
     if code in nas_completed:
         return "downloaded"
     return "none"
+
+
+def _folder_contains_video(folder: Path) -> bool:
+    """目录（递归）里是否有视频 / 未完成的视频文件——有的话绝不物理删除。"""
+    from javlibraryscrapy.utils.nfo import VIDEO_EXTENSIONS  # noqa: PLC0415
+
+    protected = set(VIDEO_EXTENSIONS) | {".part", ".xltd", ".td"}
+    try:
+        return any(
+            p.is_file() and p.suffix.lower() in protected for p in folder.rglob("*")
+        )
+    except OSError:
+        return True  # 读不了 → 当作有视频，宁可不删
 
 
 class WantedService:
@@ -131,6 +152,9 @@ class WantedService:
         self.job: Optional[WantedRefreshJob] = None
         self._thread: Optional[threading.Thread] = None
         self._loaded_at: Optional[str] = None
+        # 最近一次"从磁盘读到 / 成功落盘"的深拷贝快照：三方合并的基线。
+        # 不能拿 self._movies 当基线——调用方会先就地改它的条目再 commit。
+        self._baseline: List[Dict[str, Any]] = []
         self.reload()
 
     # ---- 加载 / 持久化 ----
@@ -139,6 +163,7 @@ class WantedService:
         with self._lock:
             if not self.data_path.exists():
                 self._movies = []
+                self._baseline = []
                 self._sorted_movies = []
                 self._months_with_missing = []
                 self._months_without_missing = []
@@ -151,6 +176,7 @@ class WantedService:
             except (json.JSONDecodeError, OSError) as e:
                 logger.warning(f"wanted JSON 加载失败：{e}")
                 self._movies = []
+                self._baseline = []
                 self._sorted_movies = []
                 self._months_with_missing = []
                 self._months_without_missing = []
@@ -163,6 +189,7 @@ class WantedService:
                     rd = entry.get("release_date") or ""
                     entry["_bucket"] = rd[:7] if (len(rd) >= 7 and rd[4] == "-") else "unknown"
             self._movies = raw
+            self._baseline = copy.deepcopy(raw)
             self._recompute_derived_unlocked()
             self._loaded_at = datetime.now().isoformat(timespec="seconds")
             logger.info(f"wanted 已加载 {len(self._movies)} 部（{self.data_path}）")
@@ -170,16 +197,22 @@ class WantedService:
     def save(self, movies: List[Dict[str, Any]]) -> None:
         """原子写。``refresh_wanted`` 内部用，外部不直接调用。同时重算派生数据。"""
         with self._lock:
-            self._movies = movies
-            self._recompute_derived_unlocked()
-            self._loaded_at = datetime.now().isoformat(timespec="seconds")
-            self.data_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.data_path.with_suffix(self.data_path.suffix + ".tmp")
-            tmp.write_text(
-                json.dumps(movies, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            tmp.replace(self.data_path)
+            self._commit_unlocked(movies)
+
+    def _commit_unlocked(self, movies: List[Dict[str, Any]]) -> None:
+        """落盘 + 发布内存快照。调用方需持有 ``_lock``。
+
+        写盘前先按"内存基线 → 磁盘现状"做三方合并（后台刷新可能已经往文件里
+        追加了新条目），再在同一把文件锁内原子写，最后才替换内存并重算派生数据。
+        任何 OSError 原样抛出：内存**不会**被更新成一份没落盘的数据。
+        磁盘文件存在却读不出（损坏）时同样抛错——宁可让这次操作失败，
+        也不用"内存里的残缺列表"把可能还能手工修复的文件覆盖掉。
+        """
+        commit_wanted_changes(self.data_path, self._baseline, movies)
+        self._movies = movies
+        self._baseline = copy.deepcopy(movies)
+        self._recompute_derived_unlocked()
+        self._loaded_at = datetime.now().isoformat(timespec="seconds")
 
     # ---- 派生数据（在锁内调用）----
     def _recompute_derived_unlocked(self) -> None:
@@ -271,6 +304,7 @@ class WantedService:
         nas_downloading: Optional[set] = None,
         nas_completed: Optional[set] = None,
         local_exists_by_code: Optional[set] = None,
+        is_local: Optional[Callable[[str], bool]] = None,
     ) -> Dict[str, Any]:
         """按月份筛选 + 关键字搜索 + 状态筛选 + 分页。
 
@@ -298,6 +332,7 @@ class WantedService:
         nas_downloading = nas_downloading or set()
         nas_completed = nas_completed or set()
         local_exists_by_code = local_exists_by_code or set()
+        is_local = is_local or (lambda c: c in local_exists_by_code)
 
         with self._lock:
             all_sorted = self._sorted_movies
@@ -310,7 +345,7 @@ class WantedService:
         # 全局状态计数（不受 month/q/filter 影响）—— 一次性算好，O(N)
         status_counts: Dict[str, int] = {s: 0 for s in STATUS_VALUES}
         for m in all_sorted:
-            s = _status_of(m, nas_downloading, nas_completed, local_exists_by_code)
+            s = _status_of(m, nas_downloading, nas_completed, local_exists_by_code, is_local)
             status_counts[s] += 1
 
         # 单次过滤：月份 + include_missing + 关键字搜索 + 状态
@@ -326,7 +361,7 @@ class WantedService:
             items = [
                 m for m in items
                 if _status_of(
-                    m, nas_downloading, nas_completed, local_exists_by_code
+                    m, nas_downloading, nas_completed, local_exists_by_code, is_local
                 ) == status_filter
             ]
         # 已是倒序，直接切片
@@ -529,16 +564,7 @@ class WantedService:
                     existing["_updated_at"] = datetime.now().isoformat(timespec="seconds")
 
             # 落盘 + 重算派生数据（save 内部已上锁；这里已持锁，拆开做）
-            self._movies = movies
-            self._recompute_derived_unlocked()
-            self._loaded_at = datetime.now().isoformat(timespec="seconds")
-            self.data_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.data_path.with_suffix(self.data_path.suffix + ".tmp")
-            tmp.write_text(
-                json.dumps(movies, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            tmp.replace(self.data_path)
+            self._commit_unlocked(movies)
 
         return {
             "code": code_norm,
@@ -739,16 +765,7 @@ class WantedService:
                 })
 
             # 一次原子落盘（所有结果合并后再写；崩了丢所有 = 比逐部写更安全）
-            self._movies = movies
-            self._recompute_derived_unlocked()
-            self._loaded_at = datetime.now().isoformat(timespec="seconds")
-            self.data_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.data_path.with_suffix(self.data_path.suffix + ".tmp")
-            tmp.write_text(
-                json.dumps(movies, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            tmp.replace(self.data_path)
+            self._commit_unlocked(movies)
 
         return {
             "results": results,
@@ -767,12 +784,18 @@ class WantedService:
         code: str,
         *,
         mw_root: Optional[Path] = None,
+        remove_assets: bool = True,
     ) -> Dict[str, Any]:
         """删除 wanted 单部：删除本地文件夹 + 在 JSON 中标记 ``_status="deleted"``。
 
         行为：
-          - 在 ``mw_root`` 下找 ``<CARID> <title>/``（大小写不敏感前缀匹配），
-            找到则 ``shutil.rmtree`` 递归删除整个文件夹
+          - 先把删除标记落盘，再清理磁盘：即使清理失败 / 进程崩溃，自动刷新
+            也不会把这条记录"复活"
+          - 只在显式传入的 ``mw_root`` 下找 ``<CARID> <title>/``（大小写不敏感
+            前缀匹配）；**不再回退到索引所在目录**（那里可能混放正片）
+          - 匹配到多个目录、或目录里含视频文件 → 拒绝物理删除，只做标记，
+            ``error`` 里说明原因
+          - ``remove_assets=False`` → 只标记，完全不碰磁盘
           - 在 wanted JSON 里给该车号标 ``_status="deleted"``、记录删除时间
             和原 folder 名（保留历史，便于 UI 显示 / 未来恢复）
           - JSON 中没该车号 → 新建一条 ``_status="deleted"`` 最小记录（让 UI
@@ -784,15 +807,14 @@ class WantedService:
         downloading / organized / downloaded，避免"已删除"的车同时显示
         "已下载" / "已整理"误导用户。
 
-        ``mw_root`` 不传 → 用 :attr:`_movies` 的 ``data_path.parent``
-        作为 fallback（保持与 wanted 抓取默认一致）。**注意**：wanted 服务
-        自己不知道 ``MOSTWANTED_LIBRARY_ROOT``（那是 route / settings 层
-        的事）；调用方（route handler）应优先从 ``settings`` 取。
+        ``mw_root`` 不传 → 不清理磁盘，只标记。调用方（route handler）应从
+        ``settings.mostwanted_library_root`` 取。
 
         返回::
 
             ``{
                 "code", "ok",                   # ok=True 表示 folder 删除成功
+                "record_marked",                # 删除标记是否已落盘
                 "deleted_at",                   # ISO 时间戳（标记写入时间）
                 "folder",                       # 被删除的 folder 名（如 "START-048 ..."）
                 "folder_deleted",               # bool; 物理删除是否成功
@@ -804,37 +826,46 @@ class WantedService:
         if not code_norm:
             return {"code": code_norm, "ok": False, "error": "空车牌"}
 
-        # 没传 mw_root → 用 data_path.parent 作 fallback
-        # （settings.mostwanted_library_root 通常就在那里）
-        if mw_root is None:
-            mw_root = self.data_path.parent
-
-        # 找 folder（大小写不敏感前缀匹配；与 _find_movie_folder 一致）
-        deleted_folder_name: Optional[str] = None
-        folder_deleted = False
-        folder_error: Optional[str] = None
-        if mw_root and mw_root.exists():
-            prefix = code_norm + " "
-            try:
-                for entry in mw_root.iterdir():
-                    if entry.is_dir() and entry.name.upper().startswith(prefix):
-                        try:
-                            shutil.rmtree(entry)
-                            deleted_folder_name = entry.name
-                            folder_deleted = True
-                            logger.info(f"已删除 wanted 文件夹：{entry}")
-                        except OSError as e:
-                            folder_error = f"删除文件夹失败：{e}"
-                            logger.warning(f"删除 wanted 文件夹失败 {entry}: {e}")
-                        break  # 第一个匹配即可
-            except OSError as e:
-                folder_error = f"枚举 {mw_root} 失败：{e}"
-                logger.warning(folder_error)
-        else:
-            folder_error = "未配置 MOSTWANTED_LIBRARY_ROOT（或目录不存在）"
-
         now = datetime.now().isoformat(timespec="seconds")
 
+        # ---- 1) 先只读地判定"能不能安全清理磁盘" ----
+        # 不再回退到 data_path.parent：那里可能混放索引、日志甚至正片。
+        # 匹配到多个目录 / 目录里有视频 → 拒绝物理删除，只做标记。
+        candidates: List[Path] = []
+        folder_error: Optional[str] = None
+        if not remove_assets:
+            folder_error = None
+        elif mw_root is None:
+            folder_error = "未配置 MOSTWANTED_LIBRARY_ROOT：已标记删除，未清理磁盘文件"
+        elif not mw_root.is_dir():
+            folder_error = f"素材根目录不存在 {mw_root}：已标记删除，未清理磁盘文件"
+        else:
+            prefix = code_norm + " "
+            try:
+                candidates = sorted(
+                    entry for entry in mw_root.iterdir()
+                    if entry.is_dir() and entry.name.upper().startswith(prefix)
+                )
+            except OSError as e:
+                folder_error = f"枚举 {mw_root} 失败：{e}（已标记删除，未清理磁盘文件）"
+                logger.warning(folder_error)
+            if len(candidates) > 1:
+                folder_error = (
+                    f"匹配到 {len(candidates)} 个目录"
+                    f"（{'、'.join(c.name for c in candidates)}），无法确定删除哪一个"
+                    "：已标记删除，未清理磁盘文件"
+                )
+                candidates = []
+            elif candidates and _folder_contains_video(candidates[0]):
+                folder_error = (
+                    f"目录 {candidates[0].name} 内含视频文件，已拒绝删除"
+                    "：仅标记删除，如需删除正片请手动处理"
+                )
+                candidates = []
+
+        # ---- 2) 先落盘"删除标记"（用户意图），再去动目录 ----
+        # 顺序反过来时，若 rmtree 之后写 JSON 失败，记录仍是 ready，
+        # 下次自动刷新会把素材重新抓回来。
         with self._lock:
             movies = list(self._movies)  # 防御性 copy
             existing = next(
@@ -853,7 +884,7 @@ class WantedService:
                     "magnet": "",
                     "_status": "deleted",
                     "_deleted_at": now,
-                    "_deleted_folder": deleted_folder_name or "",
+                    "_deleted_folder": "",
                     "_bucket": "unknown",
                     "_seen_at": now,
                     "_updated_at": now,
@@ -863,33 +894,64 @@ class WantedService:
             else:
                 existing["_status"] = "deleted"
                 existing["_deleted_at"] = now
-                if deleted_folder_name:
-                    # 本次确实删了 folder → 记录原 folder 名（覆盖旧值）
-                    existing["_deleted_folder"] = deleted_folder_name
-                # _deleted_folder 留空表示"用户点了删除但文件夹不存在"
-                # —— 仍然标 deleted（用户意图明确）
                 existing["_updated_at"] = now
 
-            # 落盘 + 重算派生数据（与 fetch_one_javbus 一致）
-            self._movies = movies
-            self._recompute_derived_unlocked()
-            self._loaded_at = datetime.now().isoformat(timespec="seconds")
-            self.data_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.data_path.with_suffix(self.data_path.suffix + ".tmp")
-            tmp.write_text(
-                json.dumps(movies, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            tmp.replace(self.data_path)
+            try:
+                self._commit_unlocked(movies)
+            except OSError as e:
+                logger.error(f"删除标记落盘失败 {code_norm}: {e}")
+                return {
+                    "code": code_norm,
+                    "ok": False,
+                    "record_marked": False,
+                    "folder": None,
+                    "folder_deleted": False,
+                    "deleted_at": None,
+                    "error": f"删除标记写入失败，未删除任何文件：{e}",
+                    "movie": dict(existing) if existing in self._movies else None,
+                }
+
+        # ---- 3) 物理清理（只有在上面判定安全时才做）----
+        deleted_folder_name: Optional[str] = None
+        folder_deleted = False
+        if candidates:
+            target = candidates[0]
+            try:
+                shutil.rmtree(target)
+                deleted_folder_name = target.name
+                folder_deleted = True
+                logger.info(f"已删除 wanted 文件夹：{target}")
+            except OSError as e:
+                folder_error = f"删除文件夹失败（记录已标记删除）：{e}"
+                logger.warning(f"删除 wanted 文件夹失败 {target}: {e}")
+        if folder_deleted:
+            # 记录实际删掉的目录名；这一步失败不影响"已删除"的事实
+            with self._lock:
+                for m in self._movies:
+                    if (m.get("code") or "").upper() == code_norm:
+                        m["_deleted_folder"] = deleted_folder_name or ""
+                try:
+                    self._commit_unlocked(list(self._movies))
+                except OSError as e:
+                    logger.warning(f"记录 _deleted_folder 失败 {code_norm}: {e}")
+
+        if folder_error:
+            logger.warning(f"delete_one {code_norm}: {folder_error}")
+
+        movie_now = next(
+            (m for m in self._movies if (m.get("code") or "").upper() == code_norm),
+            None,
+        )
 
         return {
             "code": code_norm,
             "ok": folder_deleted,  # True = folder 物理删除成功
+            "record_marked": movie_now is not None,
             "folder": deleted_folder_name,
             "folder_deleted": folder_deleted,
             "deleted_at": now,
             "error": folder_error if not folder_deleted else None,
-            "movie": dict(existing),
+            "movie": dict(movie_now) if movie_now is not None else None,
         }
 
     # ---- 预热辅助（P1）----
