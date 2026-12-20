@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from collections import Counter
 from copy import deepcopy
 from pathlib import Path
@@ -85,7 +86,8 @@ def months(rows: list[dict]) -> list[dict]:
     return [{"month": month, "count": count} for month, count in sorted(counts.items())]
 
 
-def list_payload(rows: list[dict], query: dict, *, wanted: bool) -> dict:
+def list_payload(rows: list[dict], query: dict, *, wanted: bool,
+                 nas_status: str = "not_configured") -> dict:
     """Subset of the real GET list contracts used by the frontend."""
     def param(key: str, default: str = "") -> str:
         return query.get(key, [default])[0]
@@ -107,11 +109,25 @@ def list_payload(rows: list[dict], query: dict, *, wanted: bool) -> dict:
         "items" if wanted else "movies": selected[(page - 1) * size: page * size],
     }
     if wanted:
-        payload.update(missing_in_remote_count=0, status_counts={
+        payload.update(missing_in_remote_count=0, nas_status=nas_status, status_counts={
             "none": len(rows), "downloading": 0, "downloaded": 0,
             "organized": 0, "deleted": 0,
         })
     return payload
+
+
+def scrape_job(job_id: str, status: str, *, items: list[dict], error=None,
+               save_failed: bool = False, current: str | None = None) -> dict:
+    """GET /api/job/{id} 快照，字段与 server/services/jobs.py::snapshot 一致。"""
+    return {
+        "id": job_id, "status": status, "error": error, "started_at": "2025-01-16 10:00:00",
+        "total": len(items),
+        "finished": sum(1 for it in items if it["status"] != "pending"),
+        "current": current if status == "running" else None,
+        "succeeded": sum(1 for it in items if it["status"] == "ok"),
+        "items": items, "logs": ["10:00:00 fixture"], "outputs": {},
+        "save_failed": save_failed,
+    }
 
 
 class GalleryMock:
@@ -124,9 +140,20 @@ class GalleryMock:
         self.pending_batch: Route | None = None
         self.batch_codes: list[str] = []
         self.refresh = {"status": "idle"}
+        # 连续返回 500 的次数（测试刷新轮询的重连 / 停止）；每次请求消耗 1
+        self.refresh_failures = 0
         self.backfill = {"status": "idle"}
         self.cancel_requested = False
         self.scanning = False
+        # /wanted 任务与整理端点：默认不配置 = 拒绝（fail-closed），测试按需打开
+        self.scrape_response: dict | None = None
+        self.job_snapshots: list[dict] = []          # 每次 GET /api/job/<id> 弹出一个，最后一个重复
+        self.save_response: dict | None = None       # POST /api/job/<id>/save
+        self.organize: dict | None = None            # {"dry": {...}, "apply": {...}}
+        self.organize_calls: list[str] = []          # "dry" / "real"
+        self.nas_codes: dict | None = None           # 覆盖 /api/zspace/codes
+        self.zspace_status: dict | None = None       # 覆盖 /api/zspace/status
+        self.nas_status = "not_configured"           # /api/wanted.nas_status
         # No fetch(), continue_(), or fallback(): even static assets are fulfilled here.
         self.static = {
             f"/static/{p.relative_to(STATIC).as_posix()}": p
@@ -197,12 +224,19 @@ class GalleryMock:
                 route.fulfill(body=PIXEL, content_type="image/png")
                 return
             query = parse_qs(url.query)
+            job_match = re.fullmatch(r"/api/job/([^/]+)", path)
+            if path == "/api/wanted/refresh-status" and self.refresh_failures > 0:
+                self.refresh_failures -= 1
+                route.fulfill(status=500, json={"detail": "fixture: 刷新状态服务不可用"})
+                return
             payload = {
                 "/api/wanted/months": lambda: {"months": months(self.wanted)},
-                "/api/wanted": lambda: list_payload(self.wanted, query, wanted=True),
+                "/api/wanted": lambda: list_payload(self.wanted, query, wanted=True,
+                                                    nas_status=self.nas_status),
                 "/api/library": lambda: list_payload(self.library, query, wanted=False),
-                "/api/zspace/codes": lambda: {"configured": False, "downloading": [], "completed": []},
-                "/api/zspace/status": lambda: {"configured": False},
+                "/api/zspace/codes": lambda: self.nas_codes or {
+                    "configured": False, "downloading": [], "completed": []},
+                "/api/zspace/status": lambda: self.zspace_status or {"configured": False},
                 "/api/wanted/refresh-status": lambda: self.refresh,
                 "/api/library/backfill-status": lambda: self.backfill,
                 "/api/library/status": lambda: {
@@ -218,7 +252,23 @@ class GalleryMock:
             if payload is not None:
                 route.fulfill(json=payload())
                 return
+            if job_match and self.job_snapshots:
+                route.fulfill(json=self.job_snapshot())
+                return
         elif method == "POST":
+            if path == "/api/scrape" and self.scrape_response is not None:
+                route.fulfill(json=self.scrape_response)
+                return
+            save_match = re.fullmatch(r"/api/job/([^/]+)/save", path)
+            if save_match and self.save_response is not None:
+                route.fulfill(json=self.save_response)
+                return
+            organize_match = re.fullmatch(r"/api/wanted/([^/]+)/organize", path)
+            if organize_match and self.organize is not None:
+                dry = parse_qs(url.query).get("dry_run") == ["true"]
+                self.organize_calls.append("dry" if dry else "real")
+                route.fulfill(json=self.organize["dry" if dry else "apply"])
+                return
             if path == "/api/wanted/batch-add" and self.pending_batch is None:
                 self.batch_codes = request.post_data_json["codes"]
                 self.pending_batch = route
@@ -242,6 +292,10 @@ class GalleryMock:
                 route.fulfill(json={"cancelled": True})
                 return
         self.reject(route)
+
+    def job_snapshot(self) -> dict:
+        """按顺序弹出任务快照；最后一个快照重复返回（模拟任务停在该状态）。"""
+        return self.job_snapshots.pop(0) if len(self.job_snapshots) > 1 else self.job_snapshots[0]
 
     def reject(self, route: Route) -> None:
         self.unexpected.append(f"{route.request.method} {route.request.url}")

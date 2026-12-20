@@ -8,17 +8,25 @@
 //      refetchBtnHtml / nasBadgeHtml / cardHtml）
 //   5. 渲染（render / applyLocalFilter / renderCardInPlace / cssEscape）
 //   6. 刷新状态（updateLastRefresh / phaseLabel）
-//   7. 数据加载（load / loadMonthsOnly / startRefresh / pollRefreshStatus）
-//   8. 抓取面板（openPanel / closePanel / renderJob / poll / watchJob /
-//      startScrape / copyText / download）
+//   7. 数据加载（load / loadMonthsOnly / startRefresh；轮询交给 poller.js）
+//   8. 抓取面板（openPanel / closePanel / renderJob / watchJob / startScrape /
+//      retrySave；分类汇总与重试集合来自 job-model.js，轮询来自 poller.js）
 //   9. 单部 JavBus 重抓（refetch 按钮 + visibilitychange + pagehide 防御）
 //  10. badge hover → tooltip
 //  11. 极空间 NAS 集成（loadZspaceStatus / sendToZspace / zspace 配置 modal）
 //  12. 事件绑定 + 启动
 //
-// 依赖 utils.js / month-picker.js / tooltip.js / lightbox.js。
+// 依赖 utils.js / api.js / poller.js / job-model.js / organize-confirm.js /
+//      month-picker.js / tooltip.js / lightbox.js / reviews.js。
+//
+// 任务观察器：榜单刷新（refreshPoller）与磁力抓取（jobPoller）各自独立，
+// 互不清理对方的句柄（检视报告 P1·R06）。
 
 import { $, esc, toast, copyText, download, cssEscape } from './utils.js';
+import { fetchJson, postJson } from './api.js';
+import { createPoller } from './poller.js';
+import { isJobActive, retryCodes, summarizeJob, formatSummary } from './job-model.js';
+import { createOrganizeConfirm } from './organize-confirm.js';
 import { setupMonthPicker } from './month-picker.js';
 import { fetchLibraryEntry, showTooltip, hideTooltip, renderLocalTooltip } from './tooltip.js';
 import { openGalleryLb } from './lightbox.js';
@@ -41,9 +49,10 @@ export async function initWanted() {
   let total = 0;       // 服务端返回的全集总数（受 month/q 过滤）
   let pages = 1;       // ceil(total / size)，用于分页按钮 disabled 控制
   let selected = new Set();
-  let pollTimer = null;
   let jobId = null;
   let scrapeInProgress = false;
+  let saveFailed = false;        // 最近一次任务快照 save_failed（结果文件写盘失败）
+  let submittedSkipped = [];     // 最近一次 POST /api/scrape 返回的 skipped（本地已存在）
   let listLoading = false;
   let listRequest = 0;
   let lastItems = [];
@@ -141,9 +150,15 @@ export async function initWanted() {
     return movies.filter(movie => selected.has(movie.code)).map(movie => movie.code);
   }
   function refreshCount() {
-    $('sel-count').textContent = selected.size;
     const pageCount = listLoading ? null : selectedOnPage().length;
     $('page-sel-count').textContent = pageCount ?? '…';
+    const all = selected.size;
+    $('sel-count').textContent = all;
+    // 跨页 / 跨筛选保留的选中数 > 0 时提示：导出 / 抓取只看本页
+    $('sel-scope-hint').hidden = !(pageCount !== null && all > pageCount);
+    const clearAll = $('btn-none-all');
+    clearAll.textContent = `清全部 (${all})`;
+    clearAll.disabled = all === 0;
     const hasPageSelection = pageCount !== null && pageCount > 0;
     $('btn-export').disabled = !hasPageSelection;
     $('btn-scrape').disabled = !hasPageSelection || scrapeInProgress;
@@ -182,6 +197,15 @@ export async function initWanted() {
     return `<div class="${cls}" data-code="${esc(m.code)}" title="本地库已收录">本地已有</div>`;
   }
 
+  // 「📄 仅资料」次级徽章：本地库只有该车牌的元数据（nfo / 海报），没有正片。
+  // local_exists 现在严格表示「库里有正片」，所以只在 local_exists=false 时显示；
+  // 不可点击（hover 走 .local-badge 的 library tooltip）。
+  function metaOnlyBadgeHtml(m) {
+    if (!m.local_meta_only || m.local_exists) return '';
+    return `<div class="local-badge meta-only" data-code="${esc(m.code)}"
+      title="本地库只有元数据，未找到正片">📄 仅资料</div>`;
+  }
+
   // NAS / 本地库状态徽章：放在卡片左下角（与右下角的 sample-badge 对称）。
   // 优先级：下载中 > 已整理 > 已下载（可整理） > 无徽章。
   // 三个状态语义：
@@ -209,9 +233,11 @@ export async function initWanted() {
       return `<div class="nas-badge organized" data-code="${esc(m.code)}" title="本地库已收录（library scanner 检测到）">📁 已整理</div>`;
     }
     if (nasCompleted.has(code)) {
-      // 已下载但未整理 → 整个徽章是按钮，点一下触发「整理到本地库」
-      return `<button class="nas-badge ok clickable" data-code="${esc(m.code)}"
-        title="点击整理：把 wanted 元数据 + NAS 下载视频搬到本地库">✅ 已下载 · 整理</button>`;
+      // 已下载但未整理 → 整个徽章是按钮（可聚焦），点一下先预演再确认
+      // （organize-confirm.js：dry_run → 确认 → 执行）
+      return `<button type="button" class="nas-badge ok clickable" data-code="${esc(m.code)}"
+        aria-label="预览整理 ${esc(code)}"
+        title="预览整理：把 wanted 元数据 + NAS 下载视频搬到本地库">✅ 已下载 · 整理</button>`;
     }
     // 跨设备 / 状态字段缺失 → 显示"在 NAS（其他设备）"提示，避免重复提交
     if (nasUnknownStatus.has(code) || nasSeenLocal.has(code)) {
@@ -287,7 +313,7 @@ export async function initWanted() {
           <div class="name">${esc(displayTitle(m))}</div>
           ${m.release_date ? `<div class="meta-line"><span class="icon">📅 ${esc(m.release_date)}</span></div>` : ''}
           ${m.actors ? `<div class="meta-line"><span class="icon">👤 ${esc(m.actors.split(' / ').slice(0, 3).join(' · '))}</span></div>` : ''}
-          <div class="card-badges">${deletedBadge(m)}${statusBadge(m)}${nasBadgeHtml(m)}${(m.local_samples|0) > 0 ? `<div class="sample-badge" title="本地已下载的 sample 圖片數量">${esc(m.local_samples)} 張樣品</div>` : ''}</div>
+          <div class="card-badges">${deletedBadge(m)}${statusBadge(m)}${nasBadgeHtml(m)}${metaOnlyBadgeHtml(m)}${(m.local_samples|0) > 0 ? `<div class="sample-badge" title="本地已下载的 sample 圖片數量">${esc(m.local_samples)} 張樣品</div>` : ''}</div>
         </div>
         <div class="card-footer">
           <div class="card-links">
@@ -401,14 +427,7 @@ export async function initWanted() {
     // wanted 列表 + NAS 下载代码集 并行拉（NAS 端走 30s 服务端缓存，快）
     const moviesPromise = (async () => {
       try {
-        const res = await fetch(`/api/wanted?${qs}`);
-        const text = await res.text();
-        if (!res.ok) {
-          let msg = res.statusText;
-          try { msg = (JSON.parse(text).detail || JSON.parse(text).error || msg); } catch {}
-          throw new Error(msg);
-        }
-        return JSON.parse(text);
+        return await fetchJson(`/api/wanted?${qs}`);
       } catch (e) {
         throw e;
       }
@@ -417,6 +436,7 @@ export async function initWanted() {
     try {
       const data = await moviesPromise;
       if (request !== listRequest) return;
+      if (!data || !Array.isArray(data.items)) throw new Error('列表响应格式异常');
       listLoading = false;
       grid.removeAttribute('aria-busy');
       movies = data.items || [];
@@ -424,6 +444,8 @@ export async function initWanted() {
       missingCount = data.missing_in_remote_count || 0;
       total = data.total || 0;
       pages = Math.max(1, Math.ceil(total / size));
+      // NAS 来源状态：unavailable → 常驻提示条（可关闭，每次 load 重新判定）
+      updateNasNotice(data.nas_status);
       monthPicker.render();
       renderStatusFilter();
       updateStatusCounts(data.status_counts);
@@ -458,9 +480,7 @@ export async function initWanted() {
   // 后端 30s 缓存，不会频繁摸 NAS。失败时静默降级（nasConfigured=false → 不画徽章）。
   async function loadNasCodes() {
     try {
-      const res = await fetch('/api/zspace/codes');
-      if (!res.ok) throw new Error(res.statusText);
-      const data = await res.json();
+      const data = await fetchJson('/api/zspace/codes');
       nasConfigured = !!data.configured;
       nasDownloading = new Set((data.downloading || []).map((c) => c.toUpperCase()));
       nasCompleted = new Set((data.completed || []).map((c) => c.toUpperCase()));
@@ -476,15 +496,21 @@ export async function initWanted() {
     }
   }
 
+  // NAS 状态提示条：/api/wanted 的 nas_status（ok | unavailable | not_configured）。
+  // unavailable = 拉取 NAS 任务列表失败，「下载中 / 已下载」标记可能不准。
+  // 用户关闭只对本次有效，下次 load() 重新判定。
+  function updateNasNotice(nasStatus) {
+    const el = $('nas-notice');
+    if (!el) return;
+    el.hidden = nasStatus !== 'unavailable';
+  }
+
   // 只刷新月份桶摘要（不动 grid）。
   // 用于：单车抓取后该卡片的 _bucket 跨桶迁移（比如 unknown → 2026-08），
   // 这时 month chip 上的 count 数字不准，需要重算但不重渲 grid。
   async function loadMonthsOnly() {
     try {
-      const res = await fetch('/api/wanted/months');
-      const text = await res.text();
-      if (!res.ok) throw new Error(res.statusText);
-      const data = JSON.parse(text);
+      const data = await fetchJson('/api/wanted/months');
       months = data.months || [];
       missingCount = data.missing_in_remote_count || missingCount;
       monthPicker.render();
@@ -500,9 +526,8 @@ export async function initWanted() {
   async function loadStatusCountsOnly() {
     try {
       // 复用主列表的 status_counts（全局字段，不受 filter 影响）
-      const res = await fetch('/api/wanted?size=1');
-      if (!res.ok) return;
-      const data = await res.json();
+      const data = await fetchJson('/api/wanted?size=1');
+      if (!data) return;
       updateStatusCounts(data.status_counts);
     } catch {
       // 静默失败
@@ -510,14 +535,55 @@ export async function initWanted() {
   }
 
   /* ---------- 手动刷新 ---------- */
+  // 榜单刷新轮询：独立于磁力任务轮询（jobPoller）的观察器。
+  // 单次失败不放弃（1s 后重试），连续失败 ≥10 次才停止并把「手动刷新」复位。
+  const refreshPoller = createPoller({
+    intervalMs: 1500,
+    retryDelayMs: 1000,
+    maxFailures: 10,
+    fetchSnap: () => fetchJson('/api/wanted/refresh-status'),
+    onUpdate: (snap) => {
+      if (!snap || snap.status === 'idle') {
+        $('btn-refresh').disabled = false;
+        load();
+        return false;
+      }
+      updateLastRefresh(snap);
+      if (snap.status !== 'running') {
+        $('btn-refresh').disabled = false;
+        toast(
+          snap.phase === 'error'
+            ? '刷新失败：' + (snap.error || '未知错误')
+            : `刷新完成：+${snap.wanted_added} 新增 / 更新 ${snap.wanted_updated} / JavBus ${snap.javbus_done} (${snap.javbus_failed} 失败)`
+        );
+        load();
+        return false;
+      }
+      return true;
+    },
+    // 连续失败：不要静默，告诉用户状态未知、正在重连（下次成功会覆盖文案）
+    onReconnect: () => {
+      const el = $('last-refresh');
+      el.textContent = '状态未知，重连中…';
+      el.classList.remove('has-fresh', 'is-running');
+      el.classList.add('is-stale');
+    },
+    onError: (err) => {
+      $('btn-refresh').disabled = false;
+      const el = $('last-refresh');
+      el.textContent = '状态未知（已停止重连），请刷新页面或重新「手动刷新」';
+      el.classList.remove('has-fresh', 'is-running');
+      el.classList.add('is-stale');
+      toast('获取刷新状态失败：' + err.message);
+    },
+  });
+
   async function startRefresh() {
     $('btn-refresh').disabled = true;
     $('last-refresh').textContent = '正在触发…';
     try {
-      const res = await fetch('/api/wanted/refresh', { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || res.statusText);
-      if (data.is_already_running) {
+      const data = await postJson('/api/wanted/refresh');
+      if (data && data.is_already_running) {
         toast('已有刷新任务在跑，继续轮询进度');
       } else {
         toast('刷新任务已启动');
@@ -530,33 +596,8 @@ export async function initWanted() {
     }
   }
   function pollRefreshStatus() {
-    clearInterval(pollTimer);
-    pollTimer = setInterval(async () => {
-      try {
-        const res = await fetch('/api/wanted/refresh-status');
-        if (!res.ok) return;
-        const snap = await res.json();
-        if (!snap || snap.status === 'idle') {
-          clearInterval(pollTimer);
-          pollTimer = null;
-          $('btn-refresh').disabled = false;
-          await load();
-          return;
-        }
-        updateLastRefresh(snap);
-        if (snap.status !== 'running') {
-          clearInterval(pollTimer);
-          pollTimer = null;
-          $('btn-refresh').disabled = false;
-          toast(
-            snap.phase === 'error'
-              ? '刷新失败：' + (snap.error || '未知错误')
-              : `刷新完成：+${snap.wanted_added} 新增 / 更新 ${snap.wanted_updated} / JavBus ${snap.javbus_done} (${snap.javbus_failed} 失败)`
-          );
-          await load();
-        }
-      } catch { /* 静默 */ }
-    }, 1500);
+    // 立即发第一次请求；已在轮询则忽略（start() 幂等）
+    refreshPoller.start();
   }
 
   /* ---------- 抓取面板（保持兼容）---------- */
@@ -582,6 +623,10 @@ export async function initWanted() {
     $('btn-scrape').setAttribute('aria-expanded', 'false');
   }
 
+  // 把任务快照画到面板。返回任务是否仍在进行（running / saving）。
+  // saving 视为进行中：继续轮询、按钮保持禁用、文案「正在保存结果…」；
+  // save_failed=true：任务已结束但结果文件写盘失败 → 醒目提示 + 重试保存，
+  // items 里的磁力仍可复制，「发送到 NAS」禁用（结果未落盘，发出去会丢）。
   function renderJob(job) {
     lastItems = job.items || [];
     const total = job.total || lastItems.length;
@@ -589,15 +634,32 @@ export async function initWanted() {
     $('prog-bar').style.width = pct + '%';
     $('prog-count').textContent = `${job.finished} / ${total}`;
 
-    const skippedCount = (job.outputs && job.outputs.skipped_count) || 0;
-    const skippedNote = skippedCount > 0 ? `（已跳过本地 ${skippedCount}）` : '';
+    const active = isJobActive(job.status);
+    saveFailed = !!job.save_failed;
+    const summary = summarizeJob(job, submittedSkipped);
+    const skippedNote = summary.local_skip > 0 ? `（已跳过本地 ${summary.local_skip}）` : '';
 
     if (job.status === 'running') {
       $('prog-label').textContent = job.current ? `正在抓取 ${job.current}…` : '抓取中…';
+    } else if (job.status === 'saving') {
+      $('prog-label').textContent = '正在保存结果…';
     } else if (job.status === 'error') {
       $('prog-label').textContent = `任务出错：${job.error || '未知错误'}`;
     } else {
       $('prog-label').textContent = `完成：成功 ${job.succeeded} / ${total}${skippedNote}`;
+    }
+
+    // 任务结束后常驻一行分类汇总（下一次提交新任务时隐藏）
+    const summaryEl = $('job-summary');
+    summaryEl.hidden = active;
+    if (!active) summaryEl.textContent = formatSummary(summary);
+
+    // 结果保存失败：醒目提示 + 「重试保存」
+    const alertEl = $('job-alert');
+    alertEl.hidden = !saveFailed;
+    if (saveFailed) {
+      $('job-alert-text').textContent = `结果保存失败：${job.error || '未知错误'}`;
+      $('btn-save-retry').hidden = false;
     }
 
     $('results').innerHTML = lastItems.map((it) => `
@@ -613,45 +675,50 @@ export async function initWanted() {
     log.textContent = (job.logs || []).join('\n');
     if (atBottom) log.scrollTop = log.scrollHeight;
 
-    const failed = lastItems.filter((it) =>
-      it.status === 'failed' || it.status === 'no_magnet' || it.status === 'local_skip');
-    $('btn-retry').disabled = job.status === 'running' || failed.length === 0;
-    $('btn-retry').textContent = failed.length ? `重试失败项 (${failed.length})` : '重试失败项';
+    // 计数与点击提交共用 retryCodes()（failed / no_magnet，不含 local_skip）
+    const retry = retryCodes(lastItems);
+    $('btn-retry').disabled = active || retry.length === 0;
+    $('btn-retry').textContent = retry.length ? `重试失败项 (${retry.length})` : '重试失败项';
 
     if (job.outputs && job.outputs.json) {
       $('outputs').innerHTML = `已写入：<code>${esc(job.outputs.json)}</code><br>磁力列表：<code>${esc(job.outputs.links)}</code>`;
     }
 
-    const running = job.status === 'running';
-    if (running !== scrapeInProgress) {
-      scrapeInProgress = running;
+    if (active !== scrapeInProgress) {
+      scrapeInProgress = active;
       refreshCount();
     }
-    // Scrape 进行中禁用「📥 发送到NAS」：避免把上一次 job 的 lastItems 误当作新结果提交
-    $('btn-send-zspace').disabled = running || !zspaceStatus || !zspaceStatus.configured;
-    return running;
+    // Scrape 进行中禁用「📥 发送到NAS」：避免把上一次 job 的 lastItems 误当作新结果提交；
+    // save_failed 时也禁用：结果未落盘，发出去的磁力没有留痕
+    $('btn-send-zspace').disabled = active || saveFailed || !zspaceStatus || !zspaceStatus.configured;
+    return active;
   }
 
-  async function poll() {
-    if (!jobId) return;
-    try {
-      const res = await fetch(`/api/job/${jobId}`);
-      if (!res.ok) throw new Error(await res.text());
-      const job = await res.json();
-      if (!renderJob(job)) {
-        clearInterval(pollTimer); pollTimer = null;
+  // 磁力任务轮询：独立于榜单刷新轮询（refreshPoller）。
+  // 单次 GET /api/job 失败不放弃（1s 后重试），连续失败 ≥10 次才停止并复位按钮。
+  const jobPoller = createPoller({
+    intervalMs: 1000,
+    retryDelayMs: 1000,
+    maxFailures: 10,
+    fetchSnap: () => fetchJson(`/api/job/${jobId}`),
+    onUpdate: (job) => {
+      const active = renderJob(job);
+      if (!active) {
         toast(job.status === 'error' ? '抓取任务出错' : `抓取完成，成功 ${job.succeeded} / ${job.total}`);
       }
-    } catch (e) {
-      clearInterval(pollTimer); pollTimer = null;
+      return active;
+    },
+    onError: (err) => {
       scrapeInProgress = false;
       refreshCount();
-      toast('获取任务状态失败：' + e.message);
-    }
-  }
+      toast('获取任务状态失败：' + err.message);
+    },
+  });
   function watchJob(id) {
     jobId = id; openPanel();
-    clearInterval(pollTimer); poll(); pollTimer = setInterval(poll, 1000);
+    // 新任务：先停旧观察器（作废在途回调）再启动；立即发第一次请求
+    jobPoller.stop();
+    jobPoller.start();
   }
 
   async function startScrape(codes) {
@@ -659,15 +726,21 @@ export async function initWanted() {
     scrapeInProgress = true;
     refreshCount();
     try {
-      const res = await fetch('/api/scrape', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ codes }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || res.statusText);
+      const data = await postJson('/api/scrape', { codes });
+      if (!data || !data.job_id) {
+        // outcome=no_work：全部车牌本地已存在、没有任务。不能启动轮询（没有 id），
+        // 不提示「已提交」，必须把 busy 态复位（否则页面卡死在「抓取中…」）。
+        scrapeInProgress = false;
+        refreshCount();
+        toast((data && (data.error || data.detail)) || '全部车牌本地已存在，无需抓取');
+        return;
+      }
       $('results').innerHTML = ''; $('log').textContent = ''; $('outputs').innerHTML = '';
-      const skipMsg = (data.skipped && data.skipped.length) ? `，跳过本地 ${data.skipped.length}` : '';
+      $('job-summary').hidden = true;
+      $('job-alert').hidden = true;
+      saveFailed = false;
+      submittedSkipped = Array.isArray(data.skipped) ? data.skipped : [];
+      const skipMsg = submittedSkipped.length ? `，跳过本地 ${submittedSkipped.length}` : '';
       toast(`已提交 ${data.total} 个车牌${skipMsg}`);
       watchJob(data.job_id);
     } catch (e) {
@@ -676,6 +749,32 @@ export async function initWanted() {
       toast('提交失败：' + e.message);
     }
   }
+
+  // 「重试保存」：save_failed 的任务重新写结果文件。200 → {ok, job: 最新快照}，
+  // 用返回的 job 重新 renderJob；失败 toast data.detail（api.js 已统一解析）。
+  async function retrySave() {
+    if (!jobId) return;
+    const btn = $('btn-save-retry');
+    if (btn.disabled) return;
+    btn.disabled = true;
+    const orig = btn.textContent;
+    btn.textContent = '⏳ 保存中…';
+    try {
+      const data = await postJson(`/api/job/${jobId}/save`);
+      if (data && data.job) {
+        renderJob(data.job);
+        toast(data.job.save_failed ? '保存仍未成功' : '结果已重新保存');
+      } else {
+        toast('重试保存：服务端未返回任务快照');
+      }
+    } catch (e) {
+      toast('重试保存失败：' + e.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  }
+  $('btn-save-retry').addEventListener('click', retrySave);
 
   /* ---------- 事件 ---------- */
   $('grid').addEventListener('click', (e) => {
@@ -699,12 +798,12 @@ export async function initWanted() {
       sendOneToZspace(nasBtn);
       return;
     }
-    // 点击「✅ 已下载 · 整理」徽章 → 触发整理（复制 wanted 元数据 + 移动 NAS 视频到本地库）
+    // 点击「✅ 已下载 · 整理」徽章 → 先预演（dry_run）再确认，确认后才真正整理
     const organizeBtn = e.target.closest('.nas-badge.clickable');
     if (organizeBtn) {
       e.stopPropagation();
       e.preventDefault();
-      organizeOneMovie(organizeBtn);
+      organizeConfirm.run(organizeBtn.dataset.code || '', organizeBtn);
       return;
     }
     // 点击单部 JavBus 重抓按钮 → 调 /api/wanted/{code}/javbus，成功后刷新当前页
@@ -816,14 +915,9 @@ export async function initWanted() {
     startRefetchTick(btn, controller, startedAt);
 
     try {
-      const res = await fetch(`/api/wanted/${encodeURIComponent(code)}/javbus`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
+      const data = await postJson(`/api/wanted/${encodeURIComponent(code)}/javbus`, {}, {
         signal: controller.signal,
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
       if (data.ok) {
         toast(`${code} → ${data.bucket}（${data.release_date || ''}）`);
         if (data.movie) {
@@ -833,11 +927,8 @@ export async function initWanted() {
           // （refetchBtnHtml 判断 !noSamples 才隐藏按钮）。
           // gallery-images 走 NFS thread pool 读盘，单次 < 50ms，不阻塞 UI。
           try {
-            const gr = await fetch(`/api/wanted/${encodeURIComponent(code)}/gallery-images`);
-            if (gr.ok) {
-              const gd = await gr.json();
-              data.movie.local_samples = (gd.samples || []).length;
-            }
+            const gd = await fetchJson(`/api/wanted/${encodeURIComponent(code)}/gallery-images`);
+            if (gd) data.movie.local_samples = (gd.samples || []).length;
           } catch (e) {
             // 拿不到就保持 data.movie.local_samples=0/旧值，至少不影响主流程
             console.warn(`refresh local_samples failed for ${code}:`, e);
@@ -922,14 +1013,9 @@ export async function initWanted() {
     const orig = btn.textContent;
     btn.textContent = '⏳';
     try {
-      const res = await fetch(
-        `/api/wanted/${encodeURIComponent(code)}/delete?confirm=true`,
-        { method: 'POST' }
-      );
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.detail || data.error || res.statusText);
-      }
+      const data = await postJson(
+        `/api/wanted/${encodeURIComponent(code)}/delete?confirm=true`
+      ) || {};
 
       // 成功：服务端返回了完整 entry（带 _status="deleted"）
       if (data.movie) {
@@ -1027,9 +1113,19 @@ export async function initWanted() {
     }
   });
   $('btn-all').addEventListener('click', () => { visibleCards().forEach((c) => setSelected(c.dataset.code, true)); refreshCount(); });
+  // 「清本页」只清当前页可见卡片；跨页 / 跨筛选保留的选中不动（用「清全部」）
   $('btn-none').addEventListener('click', () => {
+    visibleCards().forEach((c) => setSelected(c.dataset.code, false));
+    refreshCount();
+  });
+  // 「清全部 (N)」：清空跨页集合（N 为当前 selected.size，refreshCount 动态更新；N=0 禁用）
+  $('btn-none-all').addEventListener('click', () => {
     selected.clear();
-    document.querySelectorAll('.card').forEach((c) => { c.classList.remove('selected'); c.querySelector('input').checked = false; });
+    document.querySelectorAll('.card').forEach((c) => {
+      c.classList.remove('selected');
+      const input = c.querySelector('input');
+      if (input) input.checked = false;
+    });
     refreshCount();
   });
   $('btn-invert').addEventListener('click', () => { visibleCards().forEach((c) => setSelected(c.dataset.code, !selected.has(c.dataset.code))); refreshCount(); });
@@ -1060,12 +1156,11 @@ export async function initWanted() {
   let zspaceStatus = null;
   async function loadZspaceStatus() {
     try {
-      const res = await fetch('/api/zspace/status');
-      if (!res.ok) throw new Error(res.statusText);
-      zspaceStatus = await res.json();
+      zspaceStatus = await fetchJson('/api/zspace/status');
     } catch {
       zspaceStatus = { configured: false };
     }
+    if (!zspaceStatus) zspaceStatus = { configured: false };
     const btn = $('btn-send-zspace');
     btn.disabled = !zspaceStatus.configured;
     btn.title = zspaceStatus.configured
@@ -1096,17 +1191,11 @@ export async function initWanted() {
     const orig = btn.textContent;
     btn.textContent = '📥 推送中…';
     try {
-      const res = await fetch('/api/zspace/submit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          items: [{ code, magnet }],
-          download_path: path,
-        }),
+      const data = await postJson('/api/zspace/submit', {
+        items: [{ code, magnet }],
+        download_path: path,
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || data.error || res.statusText);
-      const results = data.results || [];
+      const results = (data && data.results) || [];
       const r = results[0] || {};
       if (r.ok) {
         btn.textContent = '✓ 已推送';
@@ -1185,6 +1274,8 @@ export async function initWanted() {
       .map((it) => ({ code: it.code, magnet: it.magnet }));
     if (!items.length) return toast('暂无磁力链接可发送');
     if (!zspaceStatus || !zspaceStatus.configured) return toast('极空间未配置');
+    // save_failed：结果文件没写盘，发出去的磁力没有留痕 —— 先「重试保存」
+    if (saveFailed) return toast('结果保存失败，请先在任务面板「重试保存」再发送');
     // prompt 在桌面 + 移动浏览器都可用，路径对话框比自定义 overlay 更稳。
     const path = window.prompt(
       `极空间下载目录（/pool/my/data/.../）`,
@@ -1198,14 +1289,8 @@ export async function initWanted() {
     btn.disabled = true;
     btn.textContent = '📥 发送中…';
     try {
-      const res = await fetch('/api/zspace/submit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items, download_path }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || data.error || res.statusText);
-      const failed = (data.results || []).filter((r) => !r.ok);
+      const data = await postJson('/api/zspace/submit', { items, download_path });
+      const failed = ((data && data.results) || []).filter((r) => !r.ok);
       if (failed.length) {
         console.warn('zspace 部分提交失败：', failed);
         // 把 NAS 业务码 + msg 直接显示在 toast（最多 3 条避免截屏塞爆），用户不用开 console 也能定位字段名问题
@@ -1217,86 +1302,67 @@ export async function initWanted() {
         const more = failed.length > 3 ? `；…还有 ${failed.length - 3} 条` : '';
         toast(`提交 ${data.total} 条，成功 ${data.ok_count}，失败 ${failed.length}：${sample}${more}`, true);
       } else {
-        toast(`已提交 ${data.total} 条磁力到 ${data.download_path}`);
+        toast(`已提交 ${(data && data.total) || items.length} 条磁力到 ${(data && data.download_path) || download_path}`);
       }
     } catch (e) {
       toast('发送失败：' + e.message, true);
     } finally {
       btn.textContent = '📥 发送到NAS';
-      btn.disabled = !zspaceStatus || !zspaceStatus.configured;
+      btn.disabled = scrapeInProgress || saveFailed || !zspaceStatus || !zspaceStatus.configured;
     }
   }
   $('btn-send-zspace').addEventListener('click', sendToZspace);
 
-  // 单卡片「整理」：把 wanted 元数据 + NAS 视频搬到本地库
-  // 后端会触发 library scanner 更新索引，整理完成后 m.local_exists=true
-  async function organizeOneMovie(btn) {
-    if (btn.disabled) return;
-    const code = btn.dataset.code || '';
-    if (!code) return;
-
-    btn.disabled = true;
-    const orig = btn.textContent;
-    btn.textContent = '⏳ 整理中…';
-    try {
-      const res = await fetch(`/api/wanted/${encodeURIComponent(code)}/organize`, {
-        method: 'POST',
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || data.error || res.statusText);
-
-      if (data.skipped === 'already_organized') {
-        toast(`${code} 已整理过（${data.dest_folder ? data.dest_folder.split(/[\\/]/).pop() : ''}）`);
-        // 仍然更新一次本地状态，避免卡片显示与实际不符
-        const i = movies.findIndex((x) => x.code === code);
-        if (i >= 0) movies[i].local_exists = true;
-        renderCardInPlace(code);
-        return;
-      }
-
-      // 后端 ok:false = 没搬任何视频（只有其它车牌 / 只有广告或未下完 / 目录读不了）。
-      // 不能当作整理成功，否则卡片会错误显示「已整理」并隐藏整理入口。
-      if (data.ok === false) {
-        toast(`${code} 未整理：${data.warning || data.error || '未找到可用视频'}`, true);
-        btn.disabled = false;
-        btn.textContent = orig;
-        loadStatusCountsOnly();
-        return;
-      }
-
-      if (data.warning) {
-        // 元数据复制了但没找到 NAS 视频 → 部分成功
-        const videoNote = (data.videos_moved || 0) > 0
-          ? `，已移 ${data.videos_moved} 个视频`
-          : ''; // 没找到视频是 warning 一部分，不重复说
-        const otherNote = (data.other_codes && data.other_codes.length)
-          ? `，下载项里还有其它车牌 ${data.other_codes.join('、')}`
-          : '';
-        toast(`${code} 部分完成：复制 ${data.files_copied} 个文件${videoNote}${otherNote}（${data.warning}）`);
-      } else {
-        const parts = [];
-        if (data.files_copied > 0) parts.push(`复制 ${data.files_copied} 个文件`);
-        if (data.videos_moved > 0) parts.push(`移 ${data.videos_moved} 个视频`);
-        if (data.other_codes && data.other_codes.length) {
-          parts.push(`其它车牌 ${data.other_codes.join('、')} 未搬`);
-        }
-        if (data.nas_source_removed) parts.push('清理源文件夹');
-        toast(`${code} 整理完成（${parts.join('，') || '0 变更'}）`);
-      }
-
-      // 关键：只有真的搬了视频才算入库；纯元数据 / 没找到视频不算，否则卡片会
-      // 错误地显示「📁 已整理」并隐藏「整理」入口。
+  // 单卡片「整理」：把 wanted 元数据 + NAS 视频搬到本地库。
+  // 流程（预演 → 确认 → 执行）在 organize-confirm.js；这里只负责解释结果并更新卡片：
+  //   - already_organized：toast，并把本地状态对齐（卡片显示「已整理」）
+  //   - ok=false：没搬任何视频（只有其它车牌 / 只有广告或未下完 / 目录读不了），
+  //     不能当作整理成功，否则卡片会错误显示「已整理」并隐藏整理入口
+  //   - warning：元数据复制了但没找到 NAS 视频 → 部分成功
+  //   - 成功：关键：只有真的搬了视频（videos_moved > 0）才标记 local_exists
+  // 后端整理成功后会触发 library scanner 更新索引。
+  function applyOrganizeOutcome(code, data) {
+    const d = data || {};
+    if (d.skipped === 'already_organized') {
+      toast(`${code} 已整理过（${d.dest_folder ? d.dest_folder.split(/[\\/]/).pop() : ''}）`);
+      // 仍然更新一次本地状态，避免卡片显示与实际不符
       const i = movies.findIndex((x) => x.code === code);
-      if (i >= 0 && Number(data.videos_moved || 0) > 0) movies[i].local_exists = true;
+      if (i >= 0) movies[i].local_exists = true;
       renderCardInPlace(code);
-      // 整理成功 → 该车从「已下载」转到「已整理」，刷新 status chips 的 count
       loadStatusCountsOnly();
-    } catch (e) {
-      toast(`${code} 整理失败：${e.message}`, true);
-      btn.disabled = false;
-      btn.textContent = orig;
+      return;
     }
+
+    if (d.ok === false) {
+      toast(`${code} 未整理：${d.warning || d.error || '未找到可用视频'}`, true);
+      loadStatusCountsOnly();
+      return;
+    }
+
+    if (d.warning) {
+      const videoNote = (d.videos_moved || 0) > 0 ? `，已移 ${d.videos_moved} 个视频` : '';
+      const otherNote = (d.other_codes && d.other_codes.length)
+        ? `，下载项里还有其它车牌 ${d.other_codes.join('、')}`
+        : '';
+      toast(`${code} 部分完成：复制 ${d.files_copied} 个文件${videoNote}${otherNote}（${d.warning}）`);
+    } else {
+      const parts = [];
+      if (d.files_copied > 0) parts.push(`复制 ${d.files_copied} 个文件`);
+      if (d.videos_moved > 0) parts.push(`移 ${d.videos_moved} 个视频`);
+      if (d.other_codes && d.other_codes.length) {
+        parts.push(`其它车牌 ${d.other_codes.join('、')} 未搬`);
+      }
+      if (d.nas_source_removed) parts.push('清理源文件夹');
+      toast(`${code} 整理完成（${parts.join('，') || '0 变更'}）`);
+    }
+
+    const i = movies.findIndex((x) => x.code === code);
+    if (i >= 0 && Number(d.videos_moved || 0) > 0) movies[i].local_exists = true;
+    renderCardInPlace(code);
+    // 整理成功 → 该车从「已下载」转到「已整理」，刷新 status chips 的 count
+    loadStatusCountsOnly();
   }
+  const organizeConfirm = createOrganizeConfirm({ onResult: applyOrganizeOutcome });
 
   $('btn-refresh').addEventListener('click', startRefresh);
 
@@ -1352,16 +1418,8 @@ export async function initWanted() {
     statusEl.classList.add('is-running');
 
     try {
-      const res = await fetch('/api/wanted/batch-add', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ codes }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.detail || data.error || res.statusText);
-      }
-      if (!Array.isArray(data.results)) throw new Error('未收到添加结果');
+      const data = await postJson('/api/wanted/batch-add', { codes });
+      if (!data || !Array.isArray(data.results)) throw new Error('未收到添加结果');
       const successful = new Set(data.results.filter(item => item.ok).map(item => item.code));
       const pending = codes.filter(code => !successful.has(code));
       const added = codes.length - pending.length;
@@ -1423,7 +1481,13 @@ export async function initWanted() {
     if (btn) copyText(btn.dataset.magnet, '已复制磁力链接');
   });
   $('btn-close').addEventListener('click', closePanel);
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePanel(); });
+  // Esc 关面板；但有原生 <dialog> 打开时（添加车牌 / 整理预览）Esc 归对话框，不动面板
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (document.querySelector('dialog[open]')) return;
+    closePanel();
+  });
+  $('nas-notice-close')?.addEventListener('click', () => { $('nas-notice').hidden = true; });
 
   // visibleCards：当前可见（未被本地搜索隐藏）的卡片，供全选/反选用
   function visibleCards() {
@@ -1437,14 +1501,11 @@ export async function initWanted() {
   await loadZspaceStatus();
   // 启动时轮询一次刷新状态（如果后台正在跑）
   try {
-    const r = await fetch('/api/wanted/refresh-status');
-    if (r.ok) {
-      const s = await r.json();
-      if (s && s.status === 'running') {
-        updateLastRefresh(s);
-        pollRefreshStatus();
-        $('btn-refresh').disabled = true;
-      }
+    const s = await fetchJson('/api/wanted/refresh-status');
+    if (s && s.status === 'running') {
+      updateLastRefresh(s);
+      pollRefreshStatus();
+      $('btn-refresh').disabled = true;
     }
   } catch { /* 静默 */ }
 }

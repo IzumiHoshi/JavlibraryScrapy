@@ -1,4 +1,7 @@
-"""Playwright tests for PR #43. Run with python -m unittest, not a live NAS."""
+"""Playwright tests for the gallery frontend (PR #43 layout + wanted page task flows).
+
+Run with python -m unittest, not a live NAS.
+"""
 
 from __future__ import annotations
 
@@ -12,7 +15,9 @@ from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import Locator, Page, expect, sync_playwright
 
-from tests.browser.fixtures import CARD_COUNT, NEW_CODES, ORIGIN, ROOT, GalleryMock, seed_fixture
+from tests.browser.fixtures import (
+    CARD_COUNT, NEW_CODES, ORIGIN, ROOT, GalleryMock, scrape_job, seed_fixture,
+)
 
 # Include the adjacent values at the 480 / 600 / 1280 breakpoints.
 WIDTHS = (280, 320, 360, 390, 479, 480, 599, 600, 760, 980, 1280, 1281, 1440)
@@ -146,11 +151,12 @@ class GalleryRegression(unittest.TestCase):
         else:
             self.assertGreaterEqual(first_row, 2, "expanded layout must use multiple columns")
 
-    def assert_menus(self, page: Page, name: str):
+    def assert_menus(self, page: Page, name: str, clear_all_count: int = 0):
         menu = page.locator(f"#toolbar-{name} .toolbar-menu")
         self.assertEqual(menu.count(), 2 if name == "wanted" else 1)
         expected = (
-            [["全选", "清空", "反选", "导出本页选中编号"], ["手动刷新", "添加车牌"]]
+            [["全选", "清本页", f"清全部 ({clear_all_count})", "反选", "导出本页选中编号"],
+             ["手动刷新", "添加车牌"]]
             if name == "wanted" else [["刷新库", "补齐缺失"]]
         )
         for i, details in enumerate(menu.all()):
@@ -189,11 +195,14 @@ class GalleryRegression(unittest.TestCase):
             if name == "wanted":
                 page.locator("#grid .card input").first.check()
                 expect(page.locator("#page-sel-count")).to_have_text("1")
+                selected_count = 1
+            else:
+                selected_count = 0
             for width, height in ((390, 844), (840, 900), (1100, 900), (1440, 1000), (390, 844)):
                 page.set_viewport_size({"width": width, "height": height})
                 self.assertTrue(page.evaluate("matchMedia('(hover: none) and (pointer: coarse)').matches"))
                 self.assert_layout(page, name, width)
-                self.assert_menus(page, name)
+                self.assert_menus(page, name, clear_all_count=selected_count)
                 toolbar = page.locator(f"#toolbar-{name}")
                 for selector in (".search-tools input", ".nsfw-toggle", ".month-trigger",
                                  ".toolbar-menu > summary"):
@@ -308,6 +317,244 @@ class GalleryRegression(unittest.TestCase):
             menu.locator("summary").click()
             expect(page.locator("#btn-refresh")).to_be_enabled()
             self.assertEqual(mock.count("POST", "/api/wanted/refresh"), 1)
+
+    def check_first_card_and_scrape(self, page: Page):
+        page.locator("#grid .card input").first.check()
+        expect(page.locator("#btn-scrape")).to_be_enabled()
+        with page.expect_response(f"{ORIGIN}/api/scrape") as submitted:
+            page.locator("#btn-scrape").click()
+        self.assertEqual(submitted.value.request.post_data_json, {"codes": ["DEMO-001"]})
+
+    def test_wanted_scrape_no_work_resets_buttons(self):
+        """outcome=no_work（全部本地已存在，没有 job_id）：不提示已提交、不轮询、按钮复位。"""
+        with self.session(390, touch=True) as (page, mock):
+            self.open_page(page, "wanted")
+            mock.scrape_response = {"outcome": "no_work",
+                                    "error": "全部 1 个车牌本地已存在，无需抓取",
+                                    "skipped": ["DEMO-001"]}
+            self.check_first_card_and_scrape(page)
+            scrape = page.locator("#btn-scrape")
+            expect(page.locator("#toast")).to_contain_text("全部 1 个车牌本地已存在")
+            expect(page.locator("#toast")).not_to_contain_text("已提交")
+            expect(scrape).to_be_enabled()
+            expect(scrape).to_have_text("抓取本页选中项")
+            expect(page.locator("#panel")).not_to_have_class(re.compile(r"\bopen\b"))
+            page.wait_for_timeout(1300)  # 超过一个轮询间隔
+            self.assertEqual(mock.count("GET", "/api/job/"), 0)
+            self.assertFalse(any(p.startswith("/api/job/") for _, p in mock.calls))
+            # 复位后可以立刻再提交另一批
+            mock.scrape_response = {"job_id": "fixture-2", "total": 1, "scrape_total": 1,
+                                    "cached_count": 0, "skipped": []}
+            mock.job_snapshots = [scrape_job("fixture-2", "done", items=[
+                {"code": "DEMO-001", "status": "ok", "magnet": "magnet:?xt=urn:btih:1"}])]
+            with page.expect_response(f"{ORIGIN}/api/job/fixture-2"):
+                scrape.click()
+            expect(page.locator("#panel")).to_have_class(re.compile(r"\bopen\b"))
+            expect(page.locator("#prog-label")).to_contain_text("完成：成功 1 / 1")
+
+    def test_wanted_job_saving_then_save_failed_retry(self):
+        """running → saving（仍进行中）→ done + save_failed：醒目提示、重试保存、汇总常驻。"""
+        with self.session(390, touch=True) as (page, mock):
+            self.open_page(page, "wanted")
+            mock.zspace_status = {"configured": True, "default_download_path": "/pool/dl"}
+            pending = [{"code": "DEMO-001", "status": "pending"}, {"code": "DEMO-002", "status": "pending"}]
+            mock.scrape_response = {"job_id": "fixture-1", "total": 2, "scrape_total": 1,
+                                    "cached_count": 1, "skipped": ["DEMO-003"]}
+            mock.job_snapshots = [
+                scrape_job("fixture-1", "running", items=pending, current="DEMO-001"),
+                scrape_job("fixture-1", "saving", items=[
+                    {"code": "DEMO-001", "status": "ok", "magnet": "magnet:?xt=urn:btih:1"},
+                    {"code": "DEMO-002", "status": "no_magnet"}]),
+                scrape_job("fixture-1", "done", error="磁盘已满", save_failed=True, items=[
+                    {"code": "DEMO-001", "status": "ok", "magnet": "magnet:?xt=urn:btih:1"},
+                    {"code": "DEMO-002", "status": "failed"}]),
+            ]
+            mock.save_response = {"ok": True, "job": scrape_job("fixture-1", "done", items=[
+                {"code": "DEMO-001", "status": "ok", "magnet": "magnet:?xt=urn:btih:1"},
+                {"code": "DEMO-002", "status": "failed"}])}
+            self.check_first_card_and_scrape(page)
+            scrape = page.locator("#btn-scrape")
+            expect(page.locator("#panel")).to_have_class(re.compile(r"\bopen\b"))
+            expect(scrape).to_be_disabled()
+            expect(scrape).to_have_text("抓取中…")
+            expect(page.locator("#prog-label")).to_contain_text("正在抓取 DEMO-001")
+            expect(page.locator("#job-summary")).to_be_hidden()
+            expect(page.locator("#btn-send-zspace")).to_be_disabled()
+            # saving：不能当完成
+            expect(page.locator("#prog-label")).to_have_text("正在保存结果…")
+            expect(scrape).to_be_disabled()
+            expect(scrape).to_have_text("抓取中…")
+            expect(page.locator("#btn-retry")).to_be_disabled()
+            # done + save_failed
+            expect(page.locator("#job-alert")).to_be_visible()
+            expect(page.locator("#job-alert-text")).to_have_text("结果保存失败：磁盘已满")
+            expect(page.locator("#job-summary")).to_have_text(
+                "选中 3 · 本地跳过 1 · 缓存 0 · 成功 1 · 无磁力 0 · 失败 1")
+            expect(scrape).to_be_enabled()
+            expect(scrape).to_have_text("抓取本页选中项")
+            retry = page.locator("#btn-save-retry")
+            expect(retry).to_be_enabled()
+            self.in_viewport(page, retry, vertical=True)
+            expect(page.locator("#btn-send-zspace")).to_be_disabled()
+            expect(page.locator("#btn-retry")).to_have_text("重试失败项 (1)")  # 不含 local_skip
+            # 复制磁力仍可用（items 已在内存）
+            expect(page.locator("#btn-copy-all")).to_be_enabled()
+            with page.expect_response(f"{ORIGIN}/api/job/fixture-1/save") as saved:
+                retry.click()
+            self.assertEqual(saved.value.request.method, "POST")
+            expect(page.locator("#job-alert")).to_be_hidden()
+            expect(page.locator("#toast")).to_contain_text("结果已重新保存")
+            expect(page.locator("#btn-send-zspace")).to_be_enabled()
+            self.assertEqual(mock.count("POST", "/api/job/fixture-1/save"), 1)
+
+    def test_wanted_refresh_poll_recovers_then_stops(self):
+        """刷新轮询失败不再静默：显示重连中、恢复后继续；连续 10 次后停止并复位按钮。"""
+        with self.session(390, touch=True) as (page, mock):
+            self.open_page(page, "wanted")
+            menu = page.locator("#toolbar-wanted .toolbar-menu").last
+            menu.locator("summary").click()
+            mock.refresh_failures = 2
+            with page.expect_response(f"{ORIGIN}/api/wanted/refresh"):
+                page.locator("#btn-refresh").click()
+            status = page.locator("#last-refresh")
+            expect(status).to_have_text("状态未知，重连中…")
+            expect(status).to_have_class(re.compile(r"\bis-stale\b"))
+            expect(page.locator("#btn-refresh")).to_be_disabled()
+            # 失败两次后恢复：继续正常显示进度（不需要重新点「手动刷新」）
+            mock.refresh = mock.running_refresh(done=3)
+            expect(status).to_contain_text("3/4")
+            mock.refresh = {**mock.running_refresh(done=4), "status": "done", "phase": "done"}
+            expect(status).to_contain_text("上次刷新：完成")
+            expect(page.locator("#btn-refresh")).to_be_enabled()
+            # 连续 10 次失败：停止重连并复位按钮（刷新任务在服务端可能仍在跑，用户可重新触发）
+            mock.refresh = mock.running_refresh(done=1)
+            mock.refresh_failures = 10
+            with page.expect_response(f"{ORIGIN}/api/wanted/refresh"):
+                page.locator("#btn-refresh").click()
+            expect(status).to_have_text("状态未知，重连中…")
+            expect(status).to_have_text(re.compile("已停止重连"), timeout=15000)
+            expect(page.locator("#btn-refresh")).to_be_enabled()
+            expect(page.locator("#toast")).to_contain_text("获取刷新状态失败")
+            self.assertEqual(mock.refresh_failures, 0)
+            self.assertEqual(mock.count("POST", "/api/wanted/refresh"), 2)
+
+    def test_wanted_organize_preview_confirm(self):
+        """点徽章先预演 → 确认框（聚焦取消）→ Esc 取消不执行 → 确认后只发一次真实请求。"""
+        with self.session(1280) as (page, mock):
+            mock.nas_codes = {"configured": True, "downloading": [], "completed": ["DEMO-001"]}
+            dest = r"Z:\lib\2025-01\DEMO-001 Fixture 00 标题"
+            mock.organize = {
+                "dry": {"ok": True, "plan": ["复制 DEMO-001.nfo → " + dest, "移动 DEMO-001.mp4 → " + dest],
+                        "videos_moved": 1, "files_copied": 3, "dest_folder": dest,
+                        "other_codes": ["DEMO-009"], "warning": "下载目录含 1 个未下完的 .part",
+                        "nas_source_removed": False, "dry_run": True},
+                "apply": {"ok": True, "videos_moved": 1, "files_copied": 3, "dest_folder": dest},
+            }
+            self.open_page(page, "wanted")
+            badge = page.locator('.nas-badge.clickable[data-code="DEMO-001"]')
+            expect(badge).to_have_attribute("aria-label", "预览整理 DEMO-001")
+            expect(badge).to_have_attribute("type", "button")
+            badge.focus()
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/api/wanted/DEMO-001/organize"
+                                      and "dry_run=true" in r.url):
+                badge.click()
+            dialog = page.get_by_role("dialog", name="预览整理 · DEMO-001")
+            expect(dialog).to_be_visible()
+            self.in_viewport(page, dialog, vertical=True)
+            expect(page.locator("#organize-cancel")).to_be_focused()
+            expect(dialog).to_contain_text("预计移动 1 个正片到 2025-01/DEMO-001 Fixture 00 标题")
+            expect(dialog).to_contain_text("复制 3 个资料文件")
+            expect(dialog).to_contain_text("下载目录含 1 个未下完的 .part")
+            expect(dialog).to_contain_text("其它车牌 DEMO-009")
+            expect(page.locator("#organize-body ol li")).to_have_count(2)
+            expect(badge).to_be_disabled()
+            self.assertEqual(mock.organize_calls, ["dry"])
+            # Esc = 取消：不执行真实整理，焦点回到徽章
+            page.keyboard.press("Escape")
+            expect(dialog).not_to_be_visible()
+            expect(badge).to_be_enabled()
+            expect(badge).to_be_focused()
+            expect(badge).to_have_text("✅ 已下载 · 整理")
+            self.assertEqual(mock.organize_calls, ["dry"])
+            # 键盘也能触发（按钮可聚焦）；确认 → 一次真实请求 → 卡片变「已整理」
+            page.keyboard.press("Enter")
+            expect(dialog).to_be_visible()
+            confirm = page.locator("#organize-ok")
+            self.in_viewport(page, confirm, vertical=True)
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/api/wanted/DEMO-001/organize"
+                                      and "dry_run" not in r.url) as applied:
+                confirm.click()
+            self.assertEqual(applied.value.request.method, "POST")
+            expect(dialog).not_to_be_visible()
+            self.assertEqual(mock.organize_calls, ["dry", "dry", "real"])
+            expect(page.locator("#toast")).to_contain_text("DEMO-001 整理完成")
+            expect(page.locator('.card[data-code="DEMO-001"] .nas-badge.organized')).to_have_text("📁 已整理")
+            expect(page.locator('.card[data-code="DEMO-001"] .nas-badge.clickable')).to_have_count(0)
+            expect(page.locator(".card[data-code='DEMO-001'] input")).to_be_focused()
+
+    def test_wanted_selection_scope_clear_page_vs_all(self):
+        """「清本页」只清当前页；「清全部 (N)」清跨页集合；全部 > 本页时提示作用范围。"""
+        with self.session(390, touch=True) as (page, mock):
+            page.add_init_script(
+                "localStorage.setItem('jav-gallery-selection', JSON.stringify(['HIDDEN-001']))")
+            self.open_page(page, "wanted")
+            expect(page.locator("#sel-count")).to_have_text("1")
+            expect(page.locator("#page-sel-count")).to_have_text("0")
+            hint = page.locator("#sel-scope-hint")
+            expect(hint).to_be_visible()
+            expect(hint).to_have_text("导出/抓取只作用于本页")
+            expect(page.locator(".selection-actions .count")).to_contain_text("已选 本页 0 / 全部 1")
+            expect(page.locator("#btn-scrape")).to_be_disabled()  # 本页没有选中
+            menu = page.locator("#toolbar-wanted .toolbar-menu").first
+            menu.locator("summary").click()
+            clear_all = page.locator("#btn-none-all")
+            expect(clear_all).to_have_text("清全部 (1)")
+            expect(clear_all).to_be_enabled()
+            page.locator("#btn-all").click()
+            expect(page.locator("#page-sel-count")).to_have_text(str(CARD_COUNT))
+            expect(page.locator("#sel-count")).to_have_text(str(CARD_COUNT + 1))
+            menu.locator("summary").click()
+            expect(clear_all).to_have_text(f"清全部 ({CARD_COUNT + 1})")
+            page.locator("#btn-none").click()
+            expect(page.locator("#page-sel-count")).to_have_text("0")
+            expect(page.locator("#sel-count")).to_have_text("1")  # 跨页的保留
+            expect(page.locator("#grid .card input:checked")).to_have_count(0)
+            menu.locator("summary").click()
+            page.locator("#btn-none-all").click()
+            expect(page.locator("#sel-count")).to_have_text("0")
+            expect(clear_all).to_have_text("清全部 (0)")
+            expect(hint).to_be_hidden()
+            expect(page.locator(".selection-actions")).to_be_hidden()
+            self.assertEqual(page.evaluate("localStorage.getItem('jav-gallery-selection')"), "[]")
+            self.assertEqual(mock.count("POST", "/api/scrape"), 0)
+
+    def test_wanted_nas_unavailable_notice_and_meta_only_badge(self):
+        """nas_status=unavailable 常驻提示（可关闭，下次 load 重判）；local_meta_only 徽章。"""
+        with self.session(390, touch=True) as (page, mock):
+            mock.nas_status = "unavailable"
+            mock.wanted[1]["local_meta_only"] = True
+            mock.wanted[2]["local_meta_only"] = True
+            mock.wanted[2]["local_exists"] = True  # 有正片 → 不显示「仅资料」
+            self.open_page(page, "wanted")
+            notice = page.locator("#nas-notice")
+            expect(notice).to_be_visible()
+            expect(notice).to_contain_text("NAS 状态暂不可用")
+            self.in_viewport(page, notice, vertical=True)
+            close = page.locator("#nas-notice-close")
+            self.assertGreaterEqual(close.bounding_box()["height"], 40 - TOLERANCE)
+            meta = page.locator('.card[data-code="DEMO-002"] .local-badge.meta-only')
+            expect(meta).to_have_text("📄 仅资料")
+            expect(meta).to_have_attribute("title", "本地库只有元数据，未找到正片")
+            expect(page.locator('.card[data-code="DEMO-002"] .nas-badge')).to_have_count(0)
+            expect(page.locator('.card[data-code="DEMO-003"] .local-badge.meta-only')).to_have_count(0)
+            expect(page.locator('.card[data-code="DEMO-003"] .nas-badge.organized')).to_have_count(1)
+            close.click()
+            expect(notice).to_be_hidden()
+            page.locator('#w-status-filter [data-status="none"]').click()  # 触发 load()
+            expect(notice).to_be_visible()
+            mock.nas_status = "ok"
+            page.locator('#w-status-filter [data-status=""]').click()
+            expect(notice).to_be_hidden()
 
     def test_library_rescan_progress(self):
         with self.session(390, touch=True) as (page, mock):

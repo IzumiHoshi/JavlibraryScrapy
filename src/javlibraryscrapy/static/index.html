@@ -41,6 +41,12 @@
         <button class="chip-btn" data-status="deleted" type="button" title="手动删除本地文件夹后标记为已删除">已删除 <span class="count" data-status-count>—</span></button>
         <button class="chip-btn" data-status="none" type="button" title="无任何 NAS / 本地库标记">无标记 <span class="count" data-status-count>—</span></button>
       </div>
+      <!-- NAS 状态不可用时的常驻提示（可关闭；每次 load() 重新判定）：
+           /api/wanted 的 nas_status === 'unavailable' 时显示 -->
+      <div id="nas-notice" class="banner nas-notice" role="status" hidden>
+        <span class="nas-notice-text">NAS 状态暂不可用，「下载中 / 已下载」标记可能不准，发送前请确认</span>
+        <button type="button" class="banner-close" id="nas-notice-close" aria-label="关闭 NAS 状态提示" title="关闭（下次刷新列表时重新判定）">×</button>
+      </div>
       <div class="month-picker-wrap">
         <button id="btn-w-month" class="month-trigger" type="button" title="按发行月份筛选">
           <span id="w-month-trigger-label">全部月份</span>
@@ -63,7 +69,8 @@
         <summary>批量选择</summary>
         <div class="toolbar-menu-content">
           <button id="btn-all">全选</button>
-          <button id="btn-none">清空</button>
+          <button id="btn-none" title="只清除当前页可见卡片的选中">清本页</button>
+          <button id="btn-none-all" title="清除所有页面（含跨筛选保留）的选中" disabled>清全部 (0)</button>
           <button id="btn-invert">反选</button>
           <button id="btn-export">导出本页选中编号</button>
         </div>
@@ -78,8 +85,8 @@
       <span id="last-refresh" class="last-refresh" role="status"></span>
       <div class="selection-actions">
         <span class="count" role="status" aria-atomic="true">
-          <span>本页已选 <b id="page-sel-count">0</b> 部</span>
-          <span>共选 <span id="sel-count">0</span> 部</span>
+          <span>已选 本页 <b id="page-sel-count">0</b> / 全部 <span id="sel-count">0</span></span>
+          <span id="sel-scope-hint" class="scope-hint" hidden>导出/抓取只作用于本页</span>
         </span>
         <button id="btn-scrape" class="primary" aria-controls="panel" aria-expanded="false" disabled>抓取本页选中项</button>
       </div>
@@ -147,6 +154,13 @@
       <span id="prog-count">0 / 0</span>
     </div>
     <div class="bar"><i id="prog-bar"></i></div>
+    <!-- 任务结束后的分类汇总（常驻，直到下一次提交新任务） -->
+    <div id="job-summary" class="job-summary" role="status" aria-atomic="true" hidden></div>
+    <!-- save_failed：抓取完成但结果文件写盘失败 → 醒目提示 + 重试保存 -->
+    <div id="job-alert" class="job-alert" role="alert" hidden>
+      <span id="job-alert-text"></span>
+      <button id="btn-save-retry" type="button" title="重新写入结果文件（magnets.json / magnets_links.txt）">重试保存</button>
+    </div>
   </div>
   <div class="panel-body">
     <div id="results"></div>
@@ -175,6 +189,16 @@
       <button class="primary" type="submit">开始抓取</button>
     </div>
   </form>
+</dialog>
+
+<!-- 整理到本地库：先预演（dry_run）再确认。由 organize-confirm.js 填充 / 控制焦点 -->
+<dialog id="organize-confirm" aria-labelledby="organize-title">
+  <h2 id="organize-title">预览整理</h2>
+  <div id="organize-body" class="organize-body"></div>
+  <div class="dialog-actions">
+    <button id="organize-cancel" type="button" autofocus>取消</button>
+    <button id="organize-ok" type="button" class="primary">确认整理</button>
+  </div>
 </dialog>
 
 <div id="tooltip" hidden></div>
