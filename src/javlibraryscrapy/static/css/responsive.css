@@ -36,7 +36,7 @@
   .card input[type="checkbox"] {
     width: 22px;
     height: 22px;
-    margin-top: 1px;
+    margin: 0;
   }
   .cover-frame {
     width: clamp(68px, 21vw, 88px);
@@ -601,6 +601,44 @@ main#grid {
 .card-actions .delete-btn:hover:not(:disabled) {
   border-color: var(--err);
   color: var(--err);
+}
+/* 卡片底部是同一组操作：统一尺寸、边框、字号与图标对齐，只保留状态色差异。 */
+.card .card-footer :is(.reviews-btn, .r-copy, .r-nas, .backfill-btn, .refetch-btn, .delete-btn),
+.card .card-footer .card-links > a {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 6px 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card-hover);
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  white-space: nowrap;
+  text-decoration: none;
+}
+.card .card-footer :is(.reviews-btn, .r-copy, .r-nas, .backfill-btn, .refetch-btn, .delete-btn):hover:not(:disabled),
+.card .card-footer .card-links > a:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  text-decoration: none;
+  transform: none;
+}
+.card .card-footer .card-actions .delete-btn:hover:not(:disabled) {
+  border-color: var(--err);
+  color: var(--err);
+}
+.card .card-footer .ico {
+  width: 14px;
+  height: 14px;
+  flex: none;
 }
 #grid > .empty {
   padding: 28px 14px;

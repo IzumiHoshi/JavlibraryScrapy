@@ -130,11 +130,13 @@ export async function initLibrary() {
           ${m.release_date ? `<div class="meta-line"><span class="icon">📅 ${esc(m.release_date)}</span></div>` : ''}
           <div class="meta-line"><span class="icon">👤</span> ${actorsHtml}</div>
           <div class="card-badges">${badge}${sampleBadge}</div>
+          <div class="folder" title="${esc(m.folder)}">${esc(m.folder)}</div>
+        </div>
+        <div class="card-footer">
           <div class="card-links">
             <button class="reviews-btn" type="button" data-code="${esc(m.carid)}" data-title="${esc(m.title || '')}" title="查看 JAVLibrary 评论（按点赞排序，已过滤广告/纯链接）">💬 评论</button>
-            <div class="card-actions">${backfillBtn}</div>
           </div>
-          <div class="folder" title="${esc(m.folder)}">${esc(m.folder)}</div>
+          <div class="card-actions">${backfillBtn}</div>
         </div>
       </div>`;
   }

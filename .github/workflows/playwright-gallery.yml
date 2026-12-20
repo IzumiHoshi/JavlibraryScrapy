@@ -1,0 +1,58 @@
+# Independent browser regression; no Docker, NAS credentials or application runtime.
+name: Gallery Playwright regression
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gallery-playwright-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gallery-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: tests/browser/requirements.txt
+
+      - name: Install dedicated test dependencies
+        run: python -m pip install -r tests/browser/requirements.txt
+
+      - name: Install matching Chromium and system dependencies
+        run: |
+          python -m playwright install --with-deps --only-shell chromium
+          sudo apt-get install -y fonts-noto-cjk
+
+      - name: Run offline browser tests
+        env:
+          PYTHONUNBUFFERED: '1'
+          PLAYWRIGHT_ARTIFACTS: temp/playwright-artifacts
+        run: |
+          set -o pipefail
+          mkdir -p temp/playwright-artifacts
+          python -m unittest -v tests.browser.fixture_contract tests.browser.gallery_regression 2>&1 | tee temp/playwright-artifacts/results.log
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gallery-playwright-failures
+          path: temp/playwright-artifacts/
+          if-no-files-found: ignore
+          retention-days: 7
