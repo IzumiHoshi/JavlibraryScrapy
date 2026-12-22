@@ -730,10 +730,9 @@ def register(app: FastAPI) -> None:
         mw_root = getattr(request.app.state.settings, "mostwanted_library_root", None)
 
         # 封面代理：跟随 GalleryState 的 image_proxy 标志（与 /api/movies 共用同一 helper）
-        # local_exists：查 gallery.library_index（in-memory，O(1)）。整理完的车 →
+        # local_exists：查 gallery.library_index（in-memory）。整理完的车 →
         # local_exists=true → 前端徽章变「📁 已整理」（紫色），点击按钮消失。
-        # 双向匹配（LibraryIndex.find_match 是 a.startswith(b) or b.startswith(a)），
-        # 兼容车牌 + 不同子编码前缀。
+        # 匹配规则见上方 _is_local（LibraryIndex.find_video_match：同片且含正片）。
         result["items"] = [
             {
                 **item,

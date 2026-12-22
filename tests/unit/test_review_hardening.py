@@ -26,6 +26,8 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
+from javlibraryscrapy.library import organizer as og  # noqa: E402
+from javlibraryscrapy.library import scanner  # noqa: E402
 from javlibraryscrapy.library.scanner import (  # noqa: E402
     LibraryIndex,
     MovieEntry,
@@ -74,7 +76,33 @@ def test_find_match_separator_rules():
     meta_only = LibraryIndex({"ABC-123": _entry("ABC-123", has_video=False)})
     assert meta_only.find_match("ABC-123") is not None
     assert meta_only.find_video_match("ABC-123") is None
+    # 精确键目录只有资料、别名目录有正片 → 仍算本地已有（「精确或明确别名且有正片」）。
+    # find_video_match 不能只看最佳命中（精确键），要继续看其余同片条目。
+    mixed = LibraryIndex({
+        "ABC-123": _entry("ABC-123", has_video=False),
+        "ABC-123-C": _entry("ABC-123-C"),
+    })
+    assert mixed.find_match("ABC-123").carid == "ABC-123"  # 元数据查询仍给精确命中
+    assert mixed.find_video_match("ABC-123").carid == "ABC-123-C"
+    # 不同片的条目有正片，不能拿来充数
+    assert LibraryIndex({
+        "ABC-123": _entry("ABC-123", has_video=False),
+        "ABC-1234": _entry("ABC-1234"),
+    }).find_video_match("ABC-123") is None
     print("✅ test_find_match_separator_rules")
+
+
+def test_find_video_match_exact_hit_does_not_scan_index():
+    """/api/wanted 的全局状态计数对每条 wanted 调一次 find_video_match：车牌不在库里时
+    本来就要全索引扫描一次（实测 1224 条约 1.5 ms）；精确命中且有正片的常见情形
+    必须保持 O(1)，不能因为"再看一眼别名"而每次都扫。"""
+    idx = LibraryIndex({"ABC-123": _entry("ABC-123")})
+    with patch.object(
+        scanner, "_same_movie_code", side_effect=AssertionError("精确命中不应全索引扫描")
+    ):
+        assert idx.find_video_match("ABC-123").carid == "ABC-123"
+        assert idx.find_match("ABC-123").carid == "ABC-123"
+    print("✅ test_find_video_match_exact_hit_does_not_scan_index")
 
 
 # --------------------------------------------------------------------------- #
@@ -478,6 +506,7 @@ def test_resolve_wanted_data_path_precedence():
 
 if __name__ == "__main__":
     test_find_match_separator_rules()
+    test_find_video_match_exact_hit_does_not_scan_index()
     test_scan_library_reports_unreadable_root()
     test_run_rescan_keeps_index_when_scan_errors()
     test_delete_one_without_root_only_marks()

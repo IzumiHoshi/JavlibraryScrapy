@@ -2,7 +2,7 @@
 本地影片库扫描与索引。
 
 扫描 Z:\\JAV（或配置指定的根目录），从每个含视频文件的目录中提取车牌与
-NFO 元数据，构建可前缀匹配的索引；落盘到 output/library_index.json。
+NFO 元数据，构建可按车牌做同片匹配的索引；落盘到 output/library_index.json。
 
 CLI 用法：
     uv run python -m javlibraryscrapy.cli.gallery  # 画廊服务（入口见 cli/gallery.py）
@@ -16,7 +16,7 @@ Import 用法：
     save_index(movies, stats, Path("output/library_index.json"), Path("Z:\\JAV"))
     data = load_index(Path("output/library_index.json"))
     idx = LibraryIndex.from_dict(data)
-    entry = idx.find_match("ABF-340")   # 双向前缀匹配
+    entry = idx.find_match("ABF-340")   # 同片匹配：精确 / 只差分隔符 / 版本后缀
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from threading import Event
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 # 项目根目录：见 javlibraryscrapy/_paths.py
 from javlibraryscrapy._paths import REPO_ROOT as ROOT  # noqa: E402
@@ -122,7 +122,7 @@ class ScanProgress:
 # ---- 工具函数 ----
 # 优先尝试的子版本车牌正则（保留 -C / -U / -2 等后缀）：
 # - find_car_bus 永远只返回主版本（ABF-340-C → ABF-340），但本地库需要保留子版本
-# - 本地库的子版本仍是合法电影，应独立索引；同时双向前缀匹配仍能命中
+# - 本地库的子版本仍是合法电影，应独立索引；同片匹配仍能把它们和主版本归为一部
 _SUBVERSION_RE = re.compile(r"^[A-Z][A-Z0-9]*-\d+(?:-[A-Z0-9]+)+")
 
 
@@ -441,7 +441,7 @@ def load_index(index_path: Path) -> Optional[Dict[str, Any]]:
 
 # ---- 索引包装 ----
 class LibraryIndex:
-    """包装 movies 字典，提供前缀匹配与列表查询。"""
+    """包装 movies 字典，提供同片匹配与列表查询。"""
 
     def __init__(self, movies: Dict[str, MovieEntry]):
         self._movies = movies
@@ -526,14 +526,44 @@ class LibraryIndex:
                     best_len = len(local_code)
         return best
 
+    def _iter_same_movie(self, target_code: str) -> Iterator[MovieEntry]:
+        """遍历所有与 ``target_code`` 同片的条目（不排序）。
+
+        判定与 :meth:`find_match` 共用 :func:`_same_movie_code`。
+        """
+        if not target_code:
+            return
+        t = target_code.strip().upper()
+        if not t:
+            return
+        exact = self._movies.get(t)
+        if exact is not None:
+            yield exact
+        t_norm = _norm_code(t)
+        for local_code, entry in self._movies.items():
+            if entry is not exact and _same_movie_code(t, t_norm, local_code):
+                yield entry
+
     def find_video_match(self, target_code: str) -> Optional[MovieEntry]:
         """同 :meth:`find_match`，但要求命中目录里**有正片**。
 
         「本地已有 / 已整理 / 抓取时跳过」都应该用这个：仅有海报 + NFO 的目录
         只是元数据（整理中途或手工放的素材），不代表用户拥有影片。
+
+        最佳命中没有正片时，继续在**其余同片条目**里找有正片的，而不是只看
+        最佳命中：精确键的目录只有资料、别名目录（``ABC-123-C``）有正片时，这部
+        片用户其实已经拥有（「精确或明确别名且有正片」）。精确命中且有正片的
+        常见情形仍走 :meth:`find_match` 的 O(1) 快路径，不多扫索引。
         """
         m = self.find_match(target_code)
-        return m if (m is not None and m.has_video) else None
+        if m is not None and m.has_video:
+            return m
+        best: Optional[MovieEntry] = None
+        for entry in self._iter_same_movie(target_code):
+            if entry is not m and entry.has_video:
+                if best is None or len(entry.carid) > len(best.carid):
+                    best = entry
+        return best
 
 
 _CODE_SEPARATORS = str.maketrans({"-": None, "_": None, " ": None})

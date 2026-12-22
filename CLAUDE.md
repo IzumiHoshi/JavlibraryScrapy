@@ -222,7 +222,7 @@ uv run python tests/integration/test_gallery_server_library.py # 离线跑画廊
 
 - `src/javlibraryscrapy/library/scanner.py` — 独立模块，提供：
   - `scan_library(root)` — 递归扫描 `root`（策略：遇到任一含视频文件的目录就停止深入），返回 `(Dict[carid, MovieEntry], ScanStats)`
-  - `LibraryIndex` — 索引包装类；`find_match(code)` 判定"同片"：精确 / 忽略分隔符相等（`IPX688` ↔ `IPX-688`）/ 同一基础车牌（`字母数字-数字`）的不同版本（`ABC-123` ↔ `ABC-123-C`、`ABC-123-CH`）；`ABC-123` 与 `ABC-1234` **不算**同片。`find_video_match(code)` 额外要求命中目录含正片，画廊里"本地已有 / 已整理 / 抓取跳过"都用它。
+  - `LibraryIndex` — 索引包装类；`find_match(code)` 判定"同片"：精确 / 忽略分隔符相等（`IPX688` ↔ `IPX-688`）/ 同一基础车牌（`字母数字-数字`）的不同版本（`ABC-123` ↔ `ABC-123-C`、`ABC-123-CH`）；`ABC-123` 与 `ABC-1234` **不算**同片。`find_video_match(code)` 在全部同片条目里找含正片的那个（精确键目录只有资料、别名目录有正片也算本地已有），画廊里"本地已有 / 已整理 / 抓取跳过"都用它。
   - `scan_library()` 在根目录不可读 / 子目录遍历失败时把错误写进 `ScanStats.errors`；`GalleryState._run_rescan` 遇到 errors **不替换已有索引**（只在没有旧索引时落盘），错误通过 `/api/library/status` 暴露。
   - `save_index` / `load_index` — 原子写入 + 加载 `output/library_index.json`（schema_version=1）
   - CLI：`uv run python -m javlibraryscrapy.library.scanner --root Z:\JAV`
