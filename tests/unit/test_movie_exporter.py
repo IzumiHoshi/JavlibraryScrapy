@@ -567,23 +567,67 @@ def test_download_samples_partial_failure_preserves_idx():
 # cleanup：临时 PNG 清理
 # --------------------------------------------------------------------------- #
 def test_cleanup_temp_pngs():
+    """只删本轮登记过的临时 <CARID>.png；根目录下其它 .png 一律不碰。"""
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
-        # 制造残留
+        # 本轮登记过的临时封面
         (root / "ABF-340.png").write_bytes(b"x")
+        # 不该动的：早先版本遗留的临时封面（车牌不在本轮）、用户自己的图片、子目录里的 png
         (root / "MIAB-001.png").write_bytes(b"x")
-        # 不应误伤的：子目录里的 png
+        (root / "notes.png").write_bytes(b"x")
         sub = root / "ABF-340 Test"
         sub.mkdir()
         (sub / "fanart.png").write_bytes(b"x")
 
         e = MovieExporter(output_root=root)
+        e._temp_covers.append(root / "ABF-340.png")
         e._cleanup_temp_pngs()
 
         assert not (root / "ABF-340.png").exists()
-        assert not (root / "MIAB-001.png").exists()
+        assert (root / "MIAB-001.png").exists(), "车牌不在本轮的旧临时封面不再被顺手清掉"
+        assert (root / "notes.png").exists(), "库根目录下用户自己的图片不能被删"
         assert (sub / "fanart.png").exists(), "子目录里的 png 不应被删"
+        assert e._temp_covers == []
         print("✅ test_cleanup_temp_pngs")
+
+
+def test_export_movies_cleans_only_registered_temp_cover():
+    """export_movies 收尾只清本轮 download_cover 登记的临时封面。
+
+    旧实现对 output_root 做 glob("*.png")：workflow 里 output_root 是用户的影片库根目录，
+    根目录下自己的 .png 会在每次导出后被删光。
+    """
+    from javlibraryscrapy.scraping.javbus import JavbusSpider
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        # 不是本轮产生的：旧版本遗留的临时封面 + 用户自己的图片
+        (root / "MIAB-001.png").write_bytes(b"x")
+        (root / "notes.png").write_bytes(b"x")
+
+        e = MovieExporter(output_root=root, collect_magnets=False)
+
+        async def fake_download_cover(self, img_url, car_id):
+            tmp = self.root_dir / f"{car_id}.png"
+            tmp.write_bytes(_fake_png_bytes())
+            return tmp
+
+        async def fake_crawl(self, car_list, session=None):
+            # 模拟 parse 下载了封面，但随后 process_movie 因标题为空中途失败 → 临时封面留下
+            cover = await self.download_cover("http://img/cover.jpg", "OK-001")
+            await self.process_movie(
+                _make_info(carid="OK-001", title="", cover_path=str(cover))
+            )
+
+        with patch.object(JavbusSpider, "download_cover", fake_download_cover),              patch.object(JavbusSpider, "crawl_and_process", fake_crawl):
+            stats = asyncio.run(e.export_movies([("OK-001", "")]))
+
+        assert stats["failed"] == 1
+        assert not (root / "OK-001.png").exists(), "本轮登记的临时封面要清掉"
+        assert (root / "MIAB-001.png").exists()
+        assert (root / "notes.png").exists()
+        print("✅ test_export_movies_cleans_only_registered_temp_cover")
+
 
 
 # --------------------------------------------------------------------------- #
@@ -704,6 +748,7 @@ if __name__ == "__main__":
     test_cover_urls_missing_skips_poster()
     test_idempotent_rerun()
     test_cleanup_temp_pngs()
+    test_export_movies_cleans_only_registered_temp_cover()
     test_magnets_index_custom_path()
     test_export_movies_calls_crawl_and_returns_stats()
     test_export_movies_on_progress_callback()

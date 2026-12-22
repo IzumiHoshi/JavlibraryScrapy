@@ -156,6 +156,8 @@ class MovieExporter(JavbusSpider):
         self._attempted_codes: set[str] = set()
         self._written_codes: set[str] = set()
         self._failed_codes: set[str] = set()
+        # 本轮 download_cover 落地 / 复用的临时 <CARID>.png，收尾时只删这些
+        self._temp_covers: List[Path] = []
 
     # ------------------------------------------------------------------ #
     # 主入口
@@ -199,6 +201,7 @@ class MovieExporter(JavbusSpider):
         self._attempted_codes = set()
         self._written_codes = set()
         self._failed_codes = set()
+        self._temp_covers = []
 
         total = len(car_list)
 
@@ -651,10 +654,29 @@ class MovieExporter(JavbusSpider):
     # ------------------------------------------------------------------ #
     # 临时文件清理
     # ------------------------------------------------------------------ #
+    async def download_cover(self, img_url: str, car_id: str) -> Optional[Path]:
+        """同父类；另外把落地 / 复用的临时 ``<CARID>.png`` 登记到本轮。
+
+        :meth:`_cleanup_temp_pngs` 只删这里登记过的文件，不再按 ``*.png`` 扫
+        output_root。
+        """
+        path = await super().download_cover(img_url, car_id)
+        if path is not None:
+            self._temp_covers.append(Path(path))
+        return path
+
     def _cleanup_temp_pngs(self) -> None:
-        """清掉 output_root 下残留的 ``<CARID>.png`` 临时封面。"""
-        for png in self.output_root.glob("*.png"):
+        """清掉本轮登记过的临时 ``<CARID>.png`` 封面（process_movie 中途失败时留下的）。
+
+        只删本轮 :meth:`download_cover` 实际落地 / 复用的文件，不再 ``glob("*.png")``：
+        output_root 是用户的库根目录（workflow）或 wanted 素材根目录，扫全部 .png
+        会把用户自己放在根目录下的图片一并删掉。早先版本遗留的临时封面（车牌不在
+        本轮）因此不再被顺手清掉，需要手动处理一次。
+        """
+        for png in self._temp_covers:
             try:
-                png.unlink()
+                if png.parent.resolve() == self.output_root.resolve() and png.is_file():
+                    png.unlink()
             except OSError:
                 pass
+        self._temp_covers = []

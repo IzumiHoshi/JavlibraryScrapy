@@ -1,14 +1,16 @@
 """检视整改（docs/architecture-ux-review.md）的回归测试。
 
 覆盖：
-- LibraryIndex.find_match 只把"版本后缀"当同片，ABC-123 与 ABC-1234 不再互相命中
+- LibraryIndex.find_match 只把"版本后缀"当同片，ABC-123 与 ABC-1234 不再互相命中；
+  同片查找表与逐条比对的旧定义等价、查询不再扫索引、upsert 后失效
 - scan_library 根目录不可读 / 遍历出错时上报 errors；GalleryState 扫描出错不替换旧索引
-- WantedService.delete_one 的物理删除边界（未配根目录 / 多目录歧义 / 含视频 → 只标记）
+- WantedService.delete_one 的物理删除边界（未配根目录 / 多目录歧义 / 含视频 → 只标记）；
+  默认只标记，清素材要显式要求；删除预演只读并给出目标目录与文件数
 - 后台刷新与手动写入的三方合并：用户的删除标记、新增条目不会被整表覆盖；
   反方向（后台刷新改写过的条目）也不会把用户刚提交的删除冲掉
 - cleanup_failed_unknown 只清理 JavBus 明确 404 的死条目
 - POST /api/scrape 全部本地已存在 → outcome=no_work（无 job_id）
-- 磁力任务 saving 状态 + 写盘失败后 retry_save_job 不联网补写
+- 磁力任务 saving 状态 + 写盘失败后 retry_save_job 不联网补写；全部命中缓存时不启动抓取器
 - wanted 数据源的唯一解析优先级
 - 整理预演的数字：预演 = 执行 = 浏览器回归用的样例（确认框展示的「预计移动 N 个正片」）
 """
@@ -101,17 +103,84 @@ def test_find_match_separator_rules():
     print("✅ test_find_match_separator_rules")
 
 
-def test_find_video_match_exact_hit_does_not_scan_index():
-    """/api/wanted 的全局状态计数对每条 wanted 调一次 find_video_match：车牌不在库里时
-    本来就要全索引扫描一次（实测 1224 条约 1.5 ms）；精确命中且有正片的常见情形
-    必须保持 O(1)，不能因为"再看一眼别名"而每次都扫。"""
-    idx = LibraryIndex({"ABC-123": _entry("ABC-123")})
-    with patch.object(
-        scanner, "_same_movie_code", side_effect=AssertionError("精确命中不应全索引扫描")
-    ):
-        assert idx.find_video_match("ABC-123").carid == "ABC-123"
-        assert idx.find_match("ABC-123").carid == "ABC-123"
-    print("✅ test_find_video_match_exact_hit_does_not_scan_index")
+def _reference_same_movie_keys(index: LibraryIndex, target: str) -> list:
+    """查找表化之前的定义：逐条比对每个索引键。排序规则与现在相同（精确键最前，
+    其余按车牌长度降序、同长度按加入顺序）。"""
+    if not target or not target.strip():
+        return []
+    t = target.strip().upper()
+    t_norm, t_base = scanner._norm_code(t), scanner._base_code(t)
+    hits = [
+        key for key in index._movies
+        if scanner._norm_code(key) == t_norm
+        or (t_base and scanner._base_code(key) == t_base)
+    ]
+    exact = t if t in index._movies else None
+    rank = {key: i for i, key in enumerate(index._movies)}
+    rest = sorted((k for k in hits if k != exact), key=lambda k: (-len(k), rank[k]))
+    return ([exact] if exact is not None else []) + rest
+
+
+def test_library_index_lookup_matches_pairwise_definition():
+    """同片查找表必须和逐条比对的旧定义给出同样的命中、同样的顺序。"""
+    keys = [
+        "ABC-123", "ABC-123-C", "ABC-123-CH", "ABC-123_uncensored", "ABC-1234",
+        "IPX-688", "IPX688", "20ID-020", "T28-543", "FC2-PPV-1234567", "ABF-375~377",
+    ]
+    index = LibraryIndex({
+        k: _entry(k, has_video=k not in ("ABC-123", "ABC-123-C")) for k in keys
+    })
+    targets = keys + [
+        "", "   ", "abc-123", " ABC-123-C ", "ABC-123-U", "ipx-688", "IPX 688",
+        "ZZZ-999", "ABC-12", "ABC-12345", "FC2-PPV-1234567-C",
+    ]
+    for target in targets:
+        expected = _reference_same_movie_keys(index, target)
+        assert index._same_movie_keys(target) == expected, target
+        assert index.find_match(target) is (index._movies[expected[0]] if expected else None), target
+        with_video = next(
+            (index._movies[k] for k in expected if index._movies[k].has_video), None
+        )
+        assert index.find_video_match(target) is with_video, target
+    # 几个具体结论，免得参考实现和被测实现一起跑偏
+    assert index.find_match("ABC-123-CH").carid == "ABC-123-CH"  # 精确键优先
+    assert index.find_match("ABC-123-U").carid == "ABC-123_uncensored"  # 更长的别名优先
+    assert index.find_video_match("ABC-123").carid == "ABC-123_uncensored"  # 精确键仅资料
+    assert index.find_match("ABC-12345") is None and index.find_match("ZZZ-999") is None
+    assert index.find_match("ABF-376") is None  # ABC-375~377 的范围名不展开成成员
+    print("✅ test_library_index_lookup_matches_pairwise_definition")
+
+
+def test_library_index_lookup_does_not_rescan_index():
+    """/api/wanted 的全局状态计数对每条 wanted 查一次「本地已有」。查找表建好之后，
+    命中和未命中都不能再逐条归一化索引键：之前未命中每次扫完整个索引（实测 1224
+    条约 1.5 ms，1000 条 wanted 就是 1.5 秒，而且是在事件循环上同步算的）。"""
+    index = LibraryIndex({f"ABC-{i:04d}": _entry(f"ABC-{i:04d}") for i in range(2000)})
+    index.find_video_match("ABC-0001")  # 预热查找表
+    calls = []
+    real_norm = scanner._norm_code
+
+    def counting_norm(code):
+        calls.append(code)
+        return real_norm(code)
+
+    with patch.object(scanner, "_norm_code", counting_norm):
+        assert index.find_video_match("ABC-0001").carid == "ABC-0001"
+        assert index.find_video_match("ZZZ-9999") is None
+        assert index.find_match("ABC-0002") is not None
+    assert len(calls) == 3, f"每次查询只应归一化目标车牌一次，实际调用 {len(calls)} 次"
+    print("✅ test_library_index_lookup_does_not_rescan_index")
+
+
+def test_library_index_upsert_invalidates_lookup_tables():
+    index = LibraryIndex({"ABC-123": _entry("ABC-123", has_video=False)})
+    assert index.find_video_match("ABC-123-C") is None  # 建表：唯一的同片条目没有正片
+    index.upsert(_entry("ABC-123-C"))  # 整理完别名版本后增量更新索引
+    assert index.find_video_match("ABC-123").carid == "ABC-123-C", "upsert 后查找表必须重建"
+    assert index.find_match("NEW-001") is None
+    index.upsert(_entry("NEW-001"))
+    assert index.find_match("NEW-001").carid == "NEW-001"
+    print("✅ test_library_index_upsert_invalidates_lookup_tables")
 
 
 # --------------------------------------------------------------------------- #
@@ -187,9 +256,12 @@ def test_delete_one_without_root_only_marks():
         lookalike = tmp / "ABF-340 T"
         lookalike.mkdir()
         (lookalike / "poster.jpg").touch()
+
+        # 默认只标记（§6③「默认只移出候选，清素材另确认」）：不碰磁盘，也不报「删除失败」
         result = svc.delete_one("ABF-340")
         assert result["record_marked"] is True and result["folder_deleted"] is False
-        assert result["error"] and "未配置" in result["error"]
+        assert result["remove_assets_requested"] is False and result["assets_removed"] is False
+        assert result["error"] is None, "没要求清素材时不应报错"
         assert lookalike.exists()
         saved = json.loads(data.read_text(encoding="utf-8"))
         assert saved[0]["_status"] == "deleted"
@@ -204,7 +276,7 @@ def test_delete_one_refuses_ambiguous_or_video_folders():
         (mw / "ABF-340 A").mkdir(parents=True)
         (mw / "ABF-340 B").mkdir()
         svc, data = _wanted_with_one(tmp)
-        r = svc.delete_one("ABF-340", mw_root=mw)
+        r = svc.delete_one("ABF-340", mw_root=mw, remove_assets=True)
         assert r["record_marked"] and not r["folder_deleted"] and "2 个目录" in r["error"]
         assert (mw / "ABF-340 A").exists() and (mw / "ABF-340 B").exists()
 
@@ -215,28 +287,107 @@ def test_delete_one_refuses_ambiguous_or_video_folders():
         video_dir.mkdir()
         (video_dir / "ABF-340.mp4").write_bytes(b"v")
         svc, data = _wanted_with_one(tmp)
-        r = svc.delete_one("ABF-340", mw_root=mw)
+        r = svc.delete_one("ABF-340", mw_root=mw, remove_assets=True)
         assert r["record_marked"] and not r["folder_deleted"] and "含视频" in r["error"]
         assert (video_dir / "ABF-340.mp4").exists()
 
-        # 唯一且无视频：才真删
+        # 唯一且无视频 + 显式要求清素材：才真删
         video_dir.rename(mw / "QQQ-111 C")
         clean = mw / "ABF-340 D"
         clean.mkdir()
         (clean / "poster.jpg").touch()
         svc, data = _wanted_with_one(tmp)
-        r = svc.delete_one("ABF-340", mw_root=mw)
-        assert r["folder_deleted"] is True and not clean.exists()
+        r = svc.delete_one("ABF-340", mw_root=mw, remove_assets=True)
+        assert r["folder_deleted"] is True and r["assets_removed"] is True and not clean.exists()
         saved = json.loads(data.read_text(encoding="utf-8"))
         assert saved[0]["_status"] == "deleted" and saved[0]["_deleted_folder"] == "ABF-340 D"
 
-        # remove_assets=False：只标记
+        # 同样「唯一且无视频」，但没显式要求（默认）：只标记，素材目录原样保留
         svc, data = _wanted_with_one(tmp)
         keep = mw / "ABF-340 E"
         keep.mkdir()
-        r = svc.delete_one("ABF-340", mw_root=mw, remove_assets=False)
-        assert r["record_marked"] and not r["folder_deleted"] and keep.exists()
+        (keep / "poster.jpg").touch()
+        r = svc.delete_one("ABF-340", mw_root=mw)
+        assert r["record_marked"] and not r["folder_deleted"] and r["error"] is None
+        assert keep.exists() and (keep / "poster.jpg").exists()
     print("✅ test_delete_one_refuses_ambiguous_or_video_folders")
+
+
+def test_delete_preview_is_read_only_and_reports_target():
+    """删除确认框的数据来源：目标目录 + 文件数 + 能不能删；预演本身不改任何东西。"""
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        mw = tmp / "mw"
+        removable = mw / "ABF-340 D"
+        (removable / "sub").mkdir(parents=True)
+        (removable / "poster.jpg").touch()
+        (removable / "sub" / "sample_001.jpg").touch()
+        svc, data = _wanted_with_one(tmp)
+        before = data.read_text(encoding="utf-8")
+
+        p = svc.preview_delete_one("abf-340", mw_root=mw)
+        assert p["code"] == "ABF-340" and p["record_exists"] is True
+        assert p["already_deleted"] is False
+        assert p["folder"] == str(removable) and p["file_count"] == 2, "文件数要递归数（目录不计）"
+        assert p["can_remove_assets"] is True and p["reason"] is None
+        assert data.read_text(encoding="utf-8") == before, "预演不能写 wanted JSON"
+        assert removable.exists() and (removable / "poster.jpg").exists()
+
+        # 不能删的几种情形：原因与提交时一致
+        assert svc.preview_delete_one("ABF-340")["can_remove_assets"] is False
+        assert "未配置" in svc.preview_delete_one("ABF-340")["reason"]
+        (mw / "ABF-340 B").mkdir()
+        p = svc.preview_delete_one("ABF-340", mw_root=mw)
+        assert p["can_remove_assets"] is False and "2 个目录" in p["reason"] and p["folder"] is None
+        (removable / "ABF-340.mp4").write_bytes(b"v")
+        (mw / "ABF-340 B").rename(mw / "ZZZ-000 B")
+        p = svc.preview_delete_one("ABF-340", mw_root=mw)
+        assert p["can_remove_assets"] is False and "含视频" in p["reason"]
+        assert svc.preview_delete_one("ABF-340", mw_root=mw / "missing")["reason"]
+        # 没有记录 / 已经是已删除
+        assert svc.preview_delete_one("ZZZ-999", mw_root=mw)["record_exists"] is False
+        svc.delete_one("ABF-340")
+        assert svc.preview_delete_one("ABF-340")["already_deleted"] is True
+    print("✅ test_delete_preview_is_read_only_and_reports_target")
+
+
+def test_delete_routes_preview_and_default_mark_only():
+    """/delete-preview 与 /delete 的 HTTP 契约：默认只标记；清素材要显式 remove_assets=true。"""
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        mw = tmp / "mw"
+        for code in ("ABC-123", "META-001"):
+            folder = mw / f"{code} film"
+            folder.mkdir(parents=True)
+            (folder / "poster.jpg").touch()
+        app = _make_app(tmp, mostwanted_library_root=mw)
+
+        res = _async("GET", app, "/api/wanted/abc-123/delete-preview")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["code"] == "ABC-123" and body["can_remove_assets"] is True
+        assert body["folder"] == str(mw / "ABC-123 film") and body["file_count"] == 1
+        assert (mw / "ABC-123 film" / "poster.jpg").exists(), "预演不能删文件"
+        assert _async("GET", app, "/api/wanted/bad%20code/delete-preview").status_code == 400
+
+        # 不带 confirm → 403（防误触）；带 confirm 但没要求清素材 → 只标记
+        assert _async("POST", app, "/api/wanted/ABC-123/delete").status_code == 403
+        res = _async("POST", app, "/api/wanted/ABC-123/delete?confirm=true")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["record_marked"] is True and body["assets_removed"] is False
+        assert body["remove_assets_requested"] is False and body["error"] is None
+        assert (mw / "ABC-123 film").exists(), "默认不删素材目录"
+
+        # 显式 remove_assets=true → 唯一匹配且不含视频，才真删
+        res = _async("POST", app, "/api/wanted/META-001/delete?confirm=true&remove_assets=true")
+        body = res.json()
+        assert body["record_marked"] is True and body["assets_removed"] is True
+        assert not (mw / "META-001 film").exists()
+
+        by_code = {i["code"]: i for i in _async("GET", app, "/api/wanted").json()["items"]}
+        assert by_code["ABC-123"]["_status"] == "deleted" and by_code["META-001"]["_status"] == "deleted"
+    print("✅ test_delete_routes_preview_and_default_mark_only")
 
 
 # --------------------------------------------------------------------------- #
@@ -499,6 +650,29 @@ def test_job_save_failure_then_retry_save_without_network():
     print("✅ test_job_save_failure_then_retry_save_without_network")
 
 
+def test_cached_only_job_writes_results_without_starting_spider():
+    """P1·R05「缓存全命中无需启动抓取器」。
+
+    提交的车牌全部命中 wanted 缓存时没有要抓的车牌；旧实现对空列表照样调用
+    crawl_and_process，白开一次 Chromium 会话（启动一次要几秒）。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        magnets = tmp / "magnets.json"
+        job = ScrapeJob("job2", [])
+        job.extra_cached = [{"code": "CAC-001", "status": "ok", "cached": True, "title": "t",
+                             "magnet": "magnet:?xt=urn:btih:CAC", "release_date": "", "actors": ""}]
+        with patch.object(
+            jobs_runner, "create_magnet_spider",
+            side_effect=AssertionError("没有要抓的车牌，不应创建 spider / 浏览器会话"),
+        ):
+            jobs_runner.run_scrape_job(job, magnets, None)
+        assert job.status == "done" and job.save_failed is False
+        links = (tmp / "magnets_links.txt").read_text(encoding="utf-8").split()
+        assert links == ["magnet:?xt=urn:btih:CAC"], "缓存命中项照常写进结果文件"
+    print("✅ test_cached_only_job_writes_results_without_starting_spider")
+
+
 def test_resolve_wanted_data_path_precedence():
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -616,11 +790,15 @@ def test_organize_preview_reports_zero_and_skips_existing_files():
 
 if __name__ == "__main__":
     test_find_match_separator_rules()
-    test_find_video_match_exact_hit_does_not_scan_index()
+    test_library_index_lookup_matches_pairwise_definition()
+    test_library_index_lookup_does_not_rescan_index()
+    test_library_index_upsert_invalidates_lookup_tables()
     test_scan_library_reports_unreadable_root()
     test_run_rescan_keeps_index_when_scan_errors()
     test_delete_one_without_root_only_marks()
     test_delete_one_refuses_ambiguous_or_video_folders()
+    test_delete_preview_is_read_only_and_reports_target()
+    test_delete_routes_preview_and_default_mark_only()
     test_merge_disk_changes_keeps_user_deletion_and_new_entries()
     test_service_commit_refuses_to_overwrite_corrupt_file()
     test_user_delete_survives_concurrent_refresh_write()
@@ -629,6 +807,7 @@ if __name__ == "__main__":
     test_cleanup_failed_unknown_only_not_found()
     test_scrape_all_local_returns_no_work()
     test_job_save_failure_then_retry_save_without_network()
+    test_cached_only_job_writes_results_without_starting_spider()
     test_resolve_wanted_data_path_precedence()
     test_organize_preview_counts_match_execution_and_browser_sample()
     test_organize_preview_reports_zero_and_skips_existing_files()

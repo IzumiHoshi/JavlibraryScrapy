@@ -26,6 +26,8 @@ import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 # 把 src/ 加到 sys.path，方便直接 ``python -m`` 跑。
 _SRC = Path(__file__).resolve().parents[2] / "src"
 if str(_SRC) not in sys.path:
@@ -942,6 +944,40 @@ def test_step3_passes_this_batch_codes_to_cleanup():
         assert not (staging / "ABF-340.png").exists()
         assert (staging / "poster.png").read_bytes() == b"mine"
     print("✅ test_step3_passes_this_batch_codes_to_cleanup")
+
+
+def test_workflow_export_error_still_cleans_staging_safely():
+    """P0-1 验收里的「导出抛错」组合：export_movies 抛异常时，兜底清理照样执行，
+    而且只清本批次车牌的临时产物；异常继续向上抛（CLI 以非零码退出）。"""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        download = root / "dl"
+        download.mkdir()
+        output = root / "out"
+        staging = output / _STAGING_DIR
+        staging.mkdir(parents=True)
+        video = staging / "ABF-340.mp4"
+        video.write_bytes(b"x")  # 本批次（导出器是打桩的，不会被搬走）
+        (staging / "ABF-340.png").write_bytes(b"temp")  # 本批次车牌的临时封面
+        (staging / "unknown.mp4").write_bytes(b"u")  # 没识别出车牌
+        (staging / "poster.png").write_bytes(b"mine")
+        movie = staging / "2026-08" / "ZZZ-111 film"  # 恢复冲突残留
+        movie.mkdir(parents=True)
+        (movie / "ZZZ-111.mp4").write_bytes(b"video")
+        (output / "2026-08" / movie.name).mkdir(parents=True)  # 冲突：目标已存在
+
+        with patch("javlibraryscrapy.cli.workflow.MovieExporter") as M:
+            M.return_value.export_movies = AsyncMock(
+                side_effect=RuntimeError("JAVBus 会话崩溃")
+            )
+            with pytest.raises(RuntimeError, match="会话崩溃"):
+                asyncio.run(workflow(download, output, min_size_mb=1))
+
+        assert not (staging / "ABF-340.png").exists(), "本批次车牌的临时封面照常清理"
+        assert video.exists() and (staging / "unknown.mp4").exists()
+        assert (staging / "poster.png").read_bytes() == b"mine"
+        assert (movie / "ZZZ-111.mp4").exists(), "冲突目录里的正片不能被兜底清理删掉"
+    print("✅ test_workflow_export_error_still_cleans_staging_safely")
 
 
 def test_step2_rename_updates_paths_for_step3():

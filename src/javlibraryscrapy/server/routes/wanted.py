@@ -387,38 +387,8 @@ def register(app: FastAPI) -> None:
         )
         return result
 
-    @app.post("/api/wanted/{carid}/delete")
-    async def delete_one_movie(
-        carid: str,
-        request: Request,
-        confirm: bool = Query(
-            default=False,
-            description=(
-                "删除确认开关。前端 UI 通过 window.confirm 已向用户确认一次；"
-                "若用户没确认就误调此 API（query 漏了 confirm=true），服务端"
-                "会拒绝执行（403）"
-            ),
-        ),
-        remove_assets: bool = Query(
-            default=True,
-            description="是否同时删除 MOSTWANTED_LIBRARY_ROOT 下的素材目录；false 时只标记删除",
-        ),
-    ) -> Dict[str, Any]:
-        """删除 wanted 单部：递归删除 ``<MOSTWANTED_LIBRARY_ROOT>/<CARID> <title>/``
-        并在 wanted JSON 中标 ``_status="deleted"``。
-
-        行为：
-          - 必须传 ``?confirm=true``，否则 403 拒绝（防爬虫 / 误触）
-          - **先落盘删除标记，再清理目录**（标记成功与否见 ``record_marked``）
-          - 只清理 ``MOSTWANTED_LIBRARY_ROOT`` 下**唯一**匹配且**不含视频**的目录；
-            匹配多个 / 含视频 / 未配置根目录 → 只标记，``error`` 说明原因
-          - 找不到 folder → 不报错，仍标 ``_status="deleted"``（用户的意图明确）
-          - folder 删除失败（NAS 离线 / 权限）→ JSON 仍标 deleted，但
-            ``folder_deleted=false``，响应带 error 字段供前端 toast 显示
-          - ``?remove_assets=false`` → 只标记，不碰磁盘
-
-        返回 :meth:`WantedService.delete_one` 的 dict，可直接 jsonify。
-        """
+    def _carid_for_delete(carid: str) -> str:
+        """删除与删除预演共用的车牌规范化；非法 → 400。"""
         carid_norm = carid.strip().upper()
         if not CARID_RE.fullmatch(carid_norm):
             raise HTTPException(status_code=400, detail="非法的车牌")
@@ -431,11 +401,66 @@ def register(app: FastAPI) -> None:
         if normalized != carid_norm:
             logger.info(f"车牌 {carid_norm} 自动规范化 → {normalized}")
             carid_norm = normalized
+        return carid_norm
+
+    @app.get("/api/wanted/{carid}/delete-preview")
+    def delete_one_preview(carid: str, request: Request) -> Dict[str, Any]:
+        """删除前的只读预演：会标记哪条记录、素材目录在哪、能不能删（含文件数）。
+
+        前端删除确认框用它展示目标；``can_remove_assets=false`` 时 ``reason`` 说明
+        为什么不会删素材目录。不写任何文件。用 ``def`` 路由：素材根可能在
+        NFS / SMB 上，交给线程池，不阻塞事件循环。
+        """
+        carid_norm = _carid_for_delete(carid)
+        wanted: WantedService = request.app.state.wanted
+        settings = request.app.state.settings
+        mw_root = getattr(settings, "mostwanted_library_root", None)
+        return wanted.preview_delete_one(
+            carid_norm, mw_root=Path(mw_root) if mw_root else None
+        )
+
+    @app.post("/api/wanted/{carid}/delete")
+    async def delete_one_movie(
+        carid: str,
+        request: Request,
+        confirm: bool = Query(
+            default=False,
+            description=(
+                "删除确认开关。前端 UI 通过确认框已向用户确认一次；"
+                "若用户没确认就误调此 API（query 漏了 confirm=true），服务端"
+                "会拒绝执行（403）"
+            ),
+        ),
+        remove_assets: bool = Query(
+            default=False,
+            description=(
+                "是否同时删除 MOSTWANTED_LIBRARY_ROOT 下的素材目录。默认 false：只标记删除；"
+                "true 时服务端仍会再判一次（唯一匹配且不含视频才删）"
+            ),
+        ),
+    ) -> Dict[str, Any]:
+        """删除 wanted 单部：在 wanted JSON 中标 ``_status="deleted"``；可选地删除素材目录。
+
+        行为：
+          - 必须传 ``?confirm=true``，否则 403 拒绝（防爬虫 / 误触）
+          - **默认只标记**，不碰磁盘；``?remove_assets=true`` 才清理
+            ``<MOSTWANTED_LIBRARY_ROOT>/<CARID> <title>/``
+          - **先落盘删除标记，再清理目录**（标记成功与否见 ``record_marked``）
+          - 只清理 ``MOSTWANTED_LIBRARY_ROOT`` 下**唯一**匹配且**不含视频**的目录；
+            匹配多个 / 含视频 / 未配置根目录 → 只标记，``error`` 说明原因
+            （判定与 ``GET …/delete-preview`` 共用，提交时按此刻的磁盘状态再判一次）
+          - 找不到 folder → 不报错，仍标 ``_status="deleted"``（用户的意图明确）
+          - folder 删除失败（NAS 离线 / 权限）→ JSON 仍标 deleted，但
+            ``assets_removed``（即 ``folder_deleted``）为 false，响应带 error 字段
+
+        返回 :meth:`WantedService.delete_one` 的 dict，可直接 jsonify。
+        """
+        carid_norm = _carid_for_delete(carid)
 
         if not confirm:
             raise HTTPException(
                 status_code=403,
-                detail="删除操作必须显式确认（前端通过 window.confirm，"
+                detail="删除操作必须显式确认（前端通过删除确认框，"
                        "API 调用需加 ?confirm=true）",
             )
 
@@ -733,23 +758,23 @@ def register(app: FastAPI) -> None:
         # local_exists：查 gallery.library_index（in-memory）。整理完的车 →
         # local_exists=true → 前端徽章变「📁 已整理」（紫色），点击按钮消失。
         # 匹配规则见上方 _is_local（LibraryIndex.find_video_match：同片且含正片）。
-        result["items"] = [
-            {
+        # 「本地已有」每项只判一次，结果同时用于 local_exists 和 local_meta_only
+        enriched = []
+        for item in result.get("items", []):
+            code = item.get("code") or ""
+            local = _is_local(code)
+            enriched.append({
                 **item,
                 "cover": local_cover_fallback(
                     mw_root,
                     code,
                     proxied_url(item.get("cover_url") or item.get("cover"), gallery),
                 ),
-                "local_samples": counts.get((item.get("code") or "").upper(), 0),
-                "local_exists": _is_local(code),
-                "local_meta_only": (not _is_local(code)) and _meta_only(code),
-            }
-            for item, code in zip(
-                result.get("items", []),
-                [item.get("code") or "" for item in result.get("items", [])],
-            )
-        ]
+                "local_samples": counts.get(code.upper(), 0),
+                "local_exists": local,
+                "local_meta_only": (not local) and _meta_only(code),
+            })
+        result["items"] = enriched
         return result
 
     @app.get("/api/wanted/{carid}/gallery-images")
