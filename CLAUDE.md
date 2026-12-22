@@ -214,7 +214,7 @@ uv run python tests/integration/test_gallery_server_library.py # 离线跑画廊
 
 **恢复路径**：`_staging/` 顶层已有视频、或月份桶里有"已完整影片目录"时跳过 step1/2，先把完整目录搬回 `output_path`（目标已存在则**保留在 staging 并汇报**）。
 
-**安全约束**：`--dry-run` 全程只读；`_cleanup_staging()` 只删可识别的临时产物（`<CARID>.png` / `<CARID>_sample_NNN.jpg`）和**确认已空**的目录（`rmdir`），绝不 `rmtree` 非空目录。`workflow()` 返回 `{"status": dry_run|done|no_videos|nothing_exported|error, ...}`，`main()` 据此返回非零退出码。
+**安全约束**：`--dry-run` 全程只读；`_cleanup_staging()` 只删**本批次车牌**的临时产物（`<CARID>.png` / `<CARID>_sample_NNN.jpg`，不按文件名形状猜）和**确认已空**的目录（`rmdir`），绝不 `rmtree` 非空目录。`workflow()` 返回 `{"status": dry_run|done|no_videos|nothing_exported|error, ...}`，`main()` 据此返回非零退出码。
 
 ### 本地影片库（`src/javlibraryscrapy/library/scanner.py` + `javlibraryscrapy.cli.gallery` 集成）
 

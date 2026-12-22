@@ -10,7 +10,7 @@
 
 | 条目 | 状态 | 落点 |
 |---|---|---|
-| P0-1 预演 / 恢复清理 | ✅ | `cli/workflow.py`：`--dry-run` 全程只读并打印恢复 / 冲突计划；`_cleanup_staging` 只删可识别临时产物与空目录（`rmdir`），冲突目录保留并汇报；`workflow()` 返回状态字典，`main()` 非零退出 |
+| P0-1 预演 / 恢复清理 | ✅ | `cli/workflow.py`：`--dry-run` 全程只读并打印恢复 / 冲突计划；`_cleanup_staging` 只删本批次车牌的临时产物与空目录（`rmdir`），冲突目录保留并汇报；`workflow()` 返回状态字典，`main()` 非零退出 |
 | P0-2 删除边界 | ✅ | `WantedService.delete_one`：先落盘标记再清目录；只在显式 `mw_root` 下、唯一匹配且不含视频（含 `.part`）时才 `rmtree`；支持 `?remove_assets=false` 只标记 |
 | P0-3 候选写入 | ✅ | `wanted_refresh.py`：读错即停；`wanted_file_lock` + `merge_disk_changes` 三方合并（基线 / 刷新版 / 磁盘版），用户删除与新增不被覆盖；最终落盘失败 → `phase=error`；`cleanup_failed_unknown` 只清 JavBus 明确 404 且非 missing 的条目 |
 | P0-4 搬运改名 | ✅ | `cli/move_videos.py`：`move_large_file(dst=)` 接收完整目标；robocopy 改名走临时目录；小文件用 `xb` 独占创建，失败只清理自己写的半截目标 |
