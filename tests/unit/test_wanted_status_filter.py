@@ -297,7 +297,11 @@ def test_delete_one_creates_minimal_entry_when_not_in_json(tmp_path):
 
 
 def test_delete_one_actually_removes_local_folder(wanted_service, tmp_path):
-    """本地库有 folder → delete_one 真的删除 + 标记 _deleted_folder。"""
+    """本地库有 folder + 显式 remove_assets=True → delete_one 真的删除 + 标记 _deleted_folder。
+
+    默认（remove_assets=False）只标记、不碰磁盘；默认行为与删除边界见
+    tests/unit/test_review_hardening.py 的删除用例。
+    """
     # 在 data_path.parent 建一个假 folder（fixture 的 data 在 tmp_path）
     # data_path.parent 是 fixture 创建的临时目录
     mw_root = wanted_service.data_path.parent
@@ -306,7 +310,7 @@ def test_delete_one_actually_removes_local_folder(wanted_service, tmp_path):
     (folder / "movie.nfo").write_text("dummy")
     assert folder.exists()
 
-    result = wanted_service.delete_one("ABF-340", mw_root=mw_root)
+    result = wanted_service.delete_one("ABF-340", mw_root=mw_root, remove_assets=True)
     assert result["ok"] is True
     assert result["folder_deleted"] is True
     assert folder.name in (result["folder"] or "")

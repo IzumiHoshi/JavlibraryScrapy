@@ -120,6 +120,14 @@ def _folder_contains_video(folder: Path) -> bool:
         return True  # 读不了 → 当作有视频，宁可不删
 
 
+def _count_files(folder: Path) -> Optional[int]:
+    """目录里（递归）有多少个文件；读不了返回 None。只用于给用户展示。"""
+    try:
+        return sum(1 for p in folder.rglob("*") if p.is_file())
+    except OSError:
+        return None
+
+
 class WantedService:
     """Wanted 状态 + 后台任务管理。
 
@@ -203,7 +211,10 @@ class WantedService:
         """落盘 + 发布内存快照。调用方需持有 ``_lock``。
 
         写盘前先按"内存基线 → 磁盘现状"做三方合并（后台刷新可能已经往文件里
-        追加了新条目），再在同一把文件锁内原子写，最后才替换内存并重算派生数据。
+        追加了新条目）；本次操作改过的条目以磁盘最新版本为底、只叠加本次改过的
+        字段，用户的删除 / 重抓不会被刷新结果冲掉（``commit_wanted_changes``
+        的 ``writer_wins``，见 :func:`merge_disk_changes`）。
+        合并后在同一把文件锁内原子写，最后才替换内存并重算派生数据。
         任何 OSError 原样抛出：内存**不会**被更新成一份没落盘的数据。
         磁盘文件存在却读不出（损坏）时同样抛错——宁可让这次操作失败，
         也不用"内存里的残缺列表"把可能还能手工修复的文件覆盖掉。
@@ -778,23 +789,117 @@ class WantedService:
             },
         }
 
-    # ---- 删除 wanted 单部（手动删除本地文件夹 + 标记状态）----
+    def _asset_target(
+        self, code_norm: str, mw_root: Optional[Path]
+    ) -> Dict[str, Any]:
+        """只读地判定「这个车牌的素材目录能不能安全清理」；预演和提交共用。
+
+        返回 ``{"folder", "file_count", "can_remove", "reason", "matches"}``：
+        ``folder`` 是唯一匹配到的目录（没有或匹配到多个则为 None），``can_remove``
+        为 True 时才允许删，否则 ``reason`` 说明为什么不能删。**不改任何文件。**
+
+        - 只在显式传入的 ``mw_root`` 下找 ``<CARID> <title>/``（大小写不敏感前缀
+          匹配）；不回退到索引所在目录——那里可能混放索引、日志甚至正片
+        - 匹配到多个目录、或目录里含视频（含 ``.part`` 等未完成文件）→ 拒绝
+        """
+        out: Dict[str, Any] = {
+            "folder": None, "file_count": None, "can_remove": False,
+            "reason": None, "matches": [],
+        }
+        if mw_root is None:
+            out["reason"] = "未配置 MOSTWANTED_LIBRARY_ROOT：只标记删除，未清理磁盘文件"
+            return out
+        if not mw_root.is_dir():
+            out["reason"] = f"素材根目录不存在 {mw_root}：只标记删除，未清理磁盘文件"
+            return out
+        prefix = code_norm + " "
+        try:
+            matches = sorted(
+                entry for entry in mw_root.iterdir()
+                if entry.is_dir() and entry.name.upper().startswith(prefix)
+            )
+        except OSError as e:
+            out["reason"] = f"枚举 {mw_root} 失败：{e}（只标记删除，未清理磁盘文件）"
+            logger.warning(out["reason"])
+            return out
+        out["matches"] = matches
+        if not matches:
+            out["reason"] = f"本地没有找到 {code_norm} 的素材目录：只标记删除"
+            return out
+        if len(matches) > 1:
+            out["reason"] = (
+                f"匹配到 {len(matches)} 个目录"
+                f"（{'、'.join(c.name for c in matches)}），无法确定删除哪一个"
+                "：只标记删除，未清理磁盘文件"
+            )
+            return out
+        folder = matches[0]
+        out["folder"] = folder
+        if _folder_contains_video(folder):
+            out["reason"] = (
+                f"目录 {folder.name} 内含视频文件，不会删除"
+                "；如需删除正片请手动处理"
+            )
+            return out
+        out["can_remove"] = True
+        out["file_count"] = _count_files(folder)
+        return out
+
+    def preview_delete_one(
+        self, code: str, *, mw_root: Optional[Path] = None
+    ) -> Dict[str, Any]:
+        """删除前的只读预演：告诉用户会标记什么、会不会动磁盘、动哪个目录。
+
+        「删除候选」默认只写标记；清素材必须由用户在确认框里显式勾选，所以要先
+        让用户看到目标目录和文件数（检视报告 P0-2 改法「展示目标及文件数」）。
+        不改任何文件。返回::
+
+            ``{"code", "title", "record_exists", "already_deleted",
+               "folder", "file_count", "can_remove_assets", "reason"}``
+        """
+        code_norm = (code or "").strip().upper()
+        if not code_norm:
+            return {"code": code_norm, "error": "空车牌", "can_remove_assets": False}
+        with self._lock:
+            record = next(
+                (dict(m) for m in self._movies
+                 if (m.get("code") or "").upper() == code_norm),
+                None,
+            )
+        # 磁盘 I/O 放在锁外（素材根可能在 NFS / SMB 上）
+        target = self._asset_target(code_norm, mw_root)
+        return {
+            "code": code_norm,
+            "title": (record or {}).get("title") or "",
+            "record_exists": record is not None,
+            "already_deleted": (record or {}).get("_status", "") == "deleted",
+            "folder": str(target["folder"]) if target["folder"] else None,
+            "file_count": target["file_count"],
+            "can_remove_assets": target["can_remove"],
+            "reason": target["reason"],
+        }
+
+    # ---- 删除 wanted 单部（标记状态；清素材需显式要求）----
     def delete_one(
         self,
         code: str,
         *,
         mw_root: Optional[Path] = None,
-        remove_assets: bool = True,
+        remove_assets: bool = False,
     ) -> Dict[str, Any]:
-        """删除 wanted 单部：删除本地文件夹 + 在 JSON 中标记 ``_status="deleted"``。
+        """删除 wanted 单部：在 JSON 中标记 ``_status="deleted"``；可选地删除本地素材目录。
 
         行为：
-          - 先把删除标记落盘，再清理磁盘：即使清理失败 / 进程崩溃，自动刷新
+          - 先把删除标记落盘，再清理目录：即使清理失败 / 进程崩溃，自动刷新
             也不会把这条记录"复活"
-          - 只在显式传入的 ``mw_root`` 下找 ``<CARID> <title>/``（大小写不敏感
-            前缀匹配）；**不再回退到索引所在目录**（那里可能混放正片）
+          - **默认只标记**（``remove_assets=False``），完全不碰磁盘；清素材必须由
+            调用方显式要求（前端确认框里的勾选，默认不勾）
+          - ``remove_assets=True`` 时也只在显式传入的 ``mw_root`` 下找
+            ``<CARID> <title>/``（大小写不敏感前缀匹配）；**不再回退到索引所在
+            目录**（那里可能混放正片）
           - 匹配到多个目录、或目录里含视频文件 → 拒绝物理删除，只做标记，
-            ``error`` 里说明原因
+            ``error`` 里说明原因（判定与 :meth:`preview_delete_one` 共用，提交时
+            会按此刻的磁盘状态再判一次）
           - ``remove_assets=False`` → 只标记，完全不碰磁盘
           - 在 wanted JSON 里给该车号标 ``_status="deleted"``、记录删除时间
             和原 folder 名（保留历史，便于 UI 显示 / 未来恢复）
@@ -833,35 +938,12 @@ class WantedService:
         # 匹配到多个目录 / 目录里有视频 → 拒绝物理删除，只做标记。
         candidates: List[Path] = []
         folder_error: Optional[str] = None
-        if not remove_assets:
-            folder_error = None
-        elif mw_root is None:
-            folder_error = "未配置 MOSTWANTED_LIBRARY_ROOT：已标记删除，未清理磁盘文件"
-        elif not mw_root.is_dir():
-            folder_error = f"素材根目录不存在 {mw_root}：已标记删除，未清理磁盘文件"
-        else:
-            prefix = code_norm + " "
-            try:
-                candidates = sorted(
-                    entry for entry in mw_root.iterdir()
-                    if entry.is_dir() and entry.name.upper().startswith(prefix)
-                )
-            except OSError as e:
-                folder_error = f"枚举 {mw_root} 失败：{e}（已标记删除，未清理磁盘文件）"
-                logger.warning(folder_error)
-            if len(candidates) > 1:
-                folder_error = (
-                    f"匹配到 {len(candidates)} 个目录"
-                    f"（{'、'.join(c.name for c in candidates)}），无法确定删除哪一个"
-                    "：已标记删除，未清理磁盘文件"
-                )
-                candidates = []
-            elif candidates and _folder_contains_video(candidates[0]):
-                folder_error = (
-                    f"目录 {candidates[0].name} 内含视频文件，已拒绝删除"
-                    "：仅标记删除，如需删除正片请手动处理"
-                )
-                candidates = []
+        if remove_assets:
+            # 判定与 preview_delete_one 共用：按此刻的磁盘状态再判一次，
+            # 唯一匹配且不含视频才真删；否则只标记，folder_error 说明原因
+            target = self._asset_target(code_norm, mw_root)
+            candidates = [target["folder"]] if target["can_remove"] else []
+            folder_error = target["reason"]
 
         # ---- 2) 先落盘"删除标记"（用户意图），再去动目录 ----
         # 顺序反过来时，若 rmtree 之后写 JSON 失败，记录仍是 ready，
@@ -906,6 +988,8 @@ class WantedService:
                     "record_marked": False,
                     "folder": None,
                     "folder_deleted": False,
+                    "assets_removed": False,
+                    "remove_assets_requested": remove_assets,
                     "deleted_at": None,
                     "error": f"删除标记写入失败，未删除任何文件：{e}",
                     "movie": dict(existing) if existing in self._movies else None,
@@ -949,6 +1033,8 @@ class WantedService:
             "record_marked": movie_now is not None,
             "folder": deleted_folder_name,
             "folder_deleted": folder_deleted,
+            "assets_removed": folder_deleted,  # 与 folder_deleted 同义
+            "remove_assets_requested": remove_assets,
             "deleted_at": now,
             "error": folder_error if not folder_deleted else None,
             "movie": dict(movie_now) if movie_now is not None else None,

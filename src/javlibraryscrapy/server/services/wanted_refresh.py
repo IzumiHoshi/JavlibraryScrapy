@@ -355,7 +355,8 @@ def save_wanted_json(
 
     并发保护：``baseline`` 是本次任务**开始时**读到的快照。写盘前会把磁盘上
     "相对于 baseline 被别人改过"的条目合并回来（用户刚删除 / 刚手动添加的），
-    避免后台刷新用旧快照整表覆盖用户操作；详见 :func:`merge_disk_changes`。
+    避免后台刷新用旧快照整表覆盖用户操作（冲突时磁盘优先——刷新结果可以重跑，
+    用户的操作不能）；详见 :func:`merge_disk_changes`。
     """
     with wanted_file_lock(data_path):
         if baseline is not None:
@@ -428,6 +429,8 @@ def merge_disk_changes(
     target: List[Dict[str, Any]],
     baseline: List[Dict[str, Any]],
     data_path: Path,
+    *,
+    writer_wins: bool = False,
 ) -> int:
     """三方合并：把磁盘上**别人**写的变化合并进 ``target``（就地修改）。
     - ``baseline``：写入方开始工作时读到的版本
@@ -438,7 +441,18 @@ def merge_disk_changes(
         其余情况（在 baseline、未被改动、但 target 里没有）视为写入方有意清理，不恢复。
      2. 磁盘相对 baseline 没变 → 用 target。
      3. target 相对 baseline 没变 → 用磁盘。
-     4. 双方都改 → 磁盘（用户的显式操作）优先；``deleted`` 标记永远优先。
+     4. 双方都改 → 由 ``writer_wins`` 决定听谁的：
+        - ``False``（默认；后台刷新经 :func:`save_wanted_json` 提交）→ 磁盘优先。
+          刷新是可重跑的批量任务，磁盘上的变化是用户的显式操作（删除 / 手动
+          添加 / 单车重抓），不能被整表覆盖；``deleted`` 标记永远优先。
+        - ``True``（用户操作经 :func:`commit_wanted_changes` 提交）→ 以磁盘版本
+          为底，叠加写入方改过的字段（:func:`_overlay_writer_changes`）。
+
+    ``writer_wins`` 必须按写入方区分。两类写入方共用这一个合并函数：如果用户
+    操作也「磁盘优先」，后台刷新刚改写过的条目就会在用户删除时把删除标记冲掉
+    ——接口回报 ``record_marked=True``，磁盘和内存里却仍是 ready。同理，磁盘
+    条目缺 ``_bucket``（:meth:`WantedService.reload` 只在内存里补）时，内存基线
+    与磁盘不逐字相等，用户的第一次写入也会被当成"磁盘被别人改过"而丢弃。
     返回合并进来的条目数。
     """
     current = load_wanted_json(data_path)
@@ -465,12 +479,39 @@ def merge_disk_changes(
         base = base_by.get(code)
         if cur == base:
             continue
-        # target 没动 → 用磁盘；双方都动 → 磁盘（用户的显式操作）优先。
-        # （deleted 标记是磁盘侧写的，自然随磁盘版本合并进来。）
+        if writer_wins and entry != base:
+            # 写入方也改了这条 → 以磁盘版本为底，只叠加写入方改过的字段
+            _overlay_writer_changes(entry, base, cur)
+            merged += 1
+            continue
+        # 写入方没动 → 用磁盘；双方都动且 writer_wins=False（后台刷新）→ 磁盘
+        # （用户的显式操作）优先。deleted 标记是磁盘侧写的，自然随磁盘版本合并进来。
         entry.clear()
         entry.update(copy.deepcopy(cur))
         merged += 1
     return merged
+
+
+def _overlay_writer_changes(
+    entry: Dict[str, Any],
+    base: Optional[Dict[str, Any]],
+    disk: Dict[str, Any],
+) -> None:
+    """把写入方相对 ``base`` 的字段变更叠加到磁盘版本 ``disk`` 上，就地写回 ``entry``。
+
+    写入方改过 / 新增的字段用写入方的值；写入方删掉的字段保持删除；其余字段
+    （写入方没碰的）用磁盘上的最新值。``base`` 为 None 表示这条对写入方也是
+    新增的，此时写入方的全部字段都算"改过"。
+    """
+    base = base or {}
+    merged = copy.deepcopy(disk)
+    for key in set(entry) | set(base):
+        if key not in entry:
+            merged.pop(key, None)
+        elif key not in base or entry[key] != base[key]:
+            merged[key] = copy.deepcopy(entry[key])
+    entry.clear()
+    entry.update(merged)
 
 
 def commit_wanted_changes(
@@ -478,11 +519,15 @@ def commit_wanted_changes(
     baseline: List[Dict[str, Any]],
     target: List[Dict[str, Any]],
 ) -> int:
-   """WantedService 写入口：持文件锁合并磁盘变化后原子写。返回合并条数。"""
-   with wanted_file_lock(data_path):
-       merged = merge_disk_changes(target, baseline, data_path)
-       _write_wanted_json_unlocked(target, data_path, None)
-       return merged
+    """WantedService 写入口（用户操作）：持文件锁合并磁盘变化后原子写。返回合并条数。
+
+    与后台刷新的 :func:`save_wanted_json` 相反，这里冲突时**写入方优先**：用户的
+    删除 / 重抓不会被刷新结果冲掉，详见 :func:`merge_disk_changes`。
+    """
+    with wanted_file_lock(data_path):
+        merged = merge_disk_changes(target, baseline, data_path, writer_wins=True)
+        _write_wanted_json_unlocked(target, data_path, None)
+        return merged
 
 # --------------------------------------------------------------------------- #
 # 主编排

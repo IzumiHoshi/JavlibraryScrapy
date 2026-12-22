@@ -26,6 +26,8 @@ import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 # 把 src/ 加到 sys.path，方便直接 ``python -m`` 跑。
 _SRC = Path(__file__).resolve().parents[2] / "src"
 if str(_SRC) not in sys.path:
@@ -33,6 +35,7 @@ if str(_SRC) not in sys.path:
 
 from javlibraryscrapy.cli.workflow import (  # noqa: E402
     _cleanup_empty_parents,
+    _cleanup_staging,
     _collect_staging_videos,
     _STAGING_DIR,
     find_video_files,
@@ -897,6 +900,86 @@ def test_workflow_cleanup_never_removes_non_empty_bucket():
         print("✅ test_workflow_cleanup_never_removes_non_empty_bucket")
 
 
+def test_cleanup_staging_only_removes_this_batch_temp_artifacts():
+    """兜底清理只删「本批次车牌」的临时封面 / 样图（P0-1 改法：只删除本批登记的临时文件）。
+
+    旧实现按文件名形状猜（``^[A-Z0-9_-]+\\.png$`` + IGNORECASE），会把用户放在 staging
+    顶层的 poster.png / cover.png 当成 ``<CARID>.png`` 删掉。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        staging = Path(td)
+        keep = ["poster.png", "cover.png", "notes.txt", "unknown.mp4",
+                "ZZZ-999.png", "ZZZ-999_sample_001.jpg"]  # 后两个的车牌不在本批次
+        for name in keep + ["ABF-340.png", "abf-340_sample_012.jpg"]:
+            (staging / name).write_bytes(b"x")
+        (staging / "empty").mkdir()
+
+        with patch("shutil.rmtree", side_effect=AssertionError("绝不 rmtree")):
+            _cleanup_staging(staging, registered_codes={"ABF-340"})
+
+        assert sorted(p.name for p in staging.iterdir()) == sorted(keep)
+        # 不带本批次车牌（恢复路径 / 一个车牌都没识别出来）→ 一个文件都不删
+        _cleanup_staging(staging)
+        assert sorted(p.name for p in staging.iterdir()) == sorted(keep)
+    print("✅ test_cleanup_staging_only_removes_this_batch_temp_artifacts")
+
+
+def test_step3_passes_this_batch_codes_to_cleanup():
+    """step3 把本批次识别出的车牌交给兜底清理；用户放在 staging 顶层的 poster.png 保留。"""
+    with tempfile.TemporaryDirectory() as td:
+        output = Path(td) / "out"
+        staging = output / _STAGING_DIR
+        staging.mkdir(parents=True)
+        video = staging / "ABF-340.mp4"
+        video.write_bytes(b"x")
+        (staging / "ABF-340.png").write_bytes(b"leftover")  # 本批次车牌的临时封面
+        (staging / "poster.png").write_bytes(b"mine")
+
+        with patch("javlibraryscrapy.cli.workflow.MovieExporter") as M:
+            M.return_value.export_movies = AsyncMock(return_value={
+                "total": 1, "written": 1, "failed": 0, "skipped": 0, "magnets_collected": 0,
+            })
+            assert asyncio.run(step3_scrape_from_paths(output, [video])) is True
+
+        assert not (staging / "ABF-340.png").exists()
+        assert (staging / "poster.png").read_bytes() == b"mine"
+    print("✅ test_step3_passes_this_batch_codes_to_cleanup")
+
+
+def test_workflow_export_error_still_cleans_staging_safely():
+    """P0-1 验收里的「导出抛错」组合：export_movies 抛异常时，兜底清理照样执行，
+    而且只清本批次车牌的临时产物；异常继续向上抛（CLI 以非零码退出）。"""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        download = root / "dl"
+        download.mkdir()
+        output = root / "out"
+        staging = output / _STAGING_DIR
+        staging.mkdir(parents=True)
+        video = staging / "ABF-340.mp4"
+        video.write_bytes(b"x")  # 本批次（导出器是打桩的，不会被搬走）
+        (staging / "ABF-340.png").write_bytes(b"temp")  # 本批次车牌的临时封面
+        (staging / "unknown.mp4").write_bytes(b"u")  # 没识别出车牌
+        (staging / "poster.png").write_bytes(b"mine")
+        movie = staging / "2026-08" / "ZZZ-111 film"  # 恢复冲突残留
+        movie.mkdir(parents=True)
+        (movie / "ZZZ-111.mp4").write_bytes(b"video")
+        (output / "2026-08" / movie.name).mkdir(parents=True)  # 冲突：目标已存在
+
+        with patch("javlibraryscrapy.cli.workflow.MovieExporter") as M:
+            M.return_value.export_movies = AsyncMock(
+                side_effect=RuntimeError("JAVBus 会话崩溃")
+            )
+            with pytest.raises(RuntimeError, match="会话崩溃"):
+                asyncio.run(workflow(download, output, min_size_mb=1))
+
+        assert not (staging / "ABF-340.png").exists(), "本批次车牌的临时封面照常清理"
+        assert video.exists() and (staging / "unknown.mp4").exists()
+        assert (staging / "poster.png").read_bytes() == b"mine"
+        assert (movie / "ZZZ-111.mp4").exists(), "冲突目录里的正片不能被兜底清理删掉"
+    print("✅ test_workflow_export_error_still_cleans_staging_safely")
+
+
 def test_step2_rename_updates_paths_for_step3():
     """改名后 step3 必须拿到新路径（历史 bug：旧路径已不存在 → 整批被跳过）。"""
     with tempfile.TemporaryDirectory() as td:
@@ -956,6 +1039,8 @@ if __name__ == "__main__":
     test_collect_staging_videos_returns_only_top_level_videos()
     test_workflow_dry_run_is_read_only_with_staging_residue()
     test_workflow_cleanup_never_removes_non_empty_bucket()
+    test_cleanup_staging_only_removes_this_batch_temp_artifacts()
+    test_step3_passes_this_batch_codes_to_cleanup()
     test_step2_rename_updates_paths_for_step3()
     test_workflow_resume_from_existing_staging()
     test_workflow_no_staging_runs_step1_and_step2()

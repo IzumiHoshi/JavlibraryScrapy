@@ -14,7 +14,8 @@
 
 安全约束（见 docs/architecture-ux-review.md P0-1）：
   - ``--dry-run`` 全程只读：不建目录、不搬恢复目录、不抓取、不清理。
-  - ``_cleanup_staging`` 只删"可识别的临时文件"和"确认已空的目录"，绝不递归
+  - ``_cleanup_staging`` 只删"本批次车牌的临时文件"（不按文件名形状猜）和
+    "确认已空的目录"，绝不递归
     删除非空目录；目标冲突 / 移动失败的影片目录一律保留并汇报。
 """
 
@@ -26,7 +27,7 @@ import re
 import shutil
 from pathlib import Path
 import sys
-from typing import Optional
+from typing import Collection, Optional
 
 from dotenv import load_dotenv
 from javlibraryscrapy._paths import REPO_ROOT as _project_root
@@ -421,8 +422,8 @@ async def step3_scrape_from_paths(
         stats = await exporter.export_movies(cars)
     finally:
         # 无论成功 / 异常 / 部分失败，**都执行** staging 兜底清理
-        # （用户恢复的顶层视频文件会被保留）
-        _cleanup_staging(staging)
+        # （用户恢复的顶层视频文件会被保留；只删本批次车牌的临时产物）
+        _cleanup_staging(staging, registered_codes={car_id for car_id, _ in cars})
 
     logger.info(
         f"削刮完成：written={stats['written']}，failed={stats['failed']}，"
@@ -435,13 +436,37 @@ async def step3_scrape_from_paths(
     return stats["written"] > 0
 
 
-_TEMP_COVER_RE = re.compile(r"^[A-Z0-9_-]+\.png$", re.IGNORECASE)
-_TEMP_SAMPLE_RE = re.compile(r"^[A-Z0-9_-]+_sample_\d+\.jpg$", re.IGNORECASE)
+_TEMP_SAMPLE_RE = re.compile(r"^(.+)_sample_\d+$")
 
 
-def _is_temp_artifact(name: str) -> bool:
-    """MovieExporter 的临时封面 / 样图：``<CARID>.png`` / ``<CARID>_sample_NNN.jpg``。"""
-    return bool(_TEMP_COVER_RE.match(name) or _TEMP_SAMPLE_RE.match(name))
+def _temp_artifact_carid(name: str) -> Optional[str]:
+    """``name`` 形如 ``<CARID>.png`` / ``<CARID>_sample_NNN.jpg`` 时返回其中的车牌（大写），
+    否则返回 None。"""
+    stem, dot, ext = name.rpartition(".")
+    if not dot:
+        return None
+    ext = f".{ext.lower()}"
+    if ext == ".png":
+        return stem.upper()
+    m = _TEMP_SAMPLE_RE.fullmatch(stem)
+    return m.group(1).upper() if (ext == ".jpg" and m) else None
+
+
+def _is_registered_temp_artifact(name: str, registered_codes: Collection[str]) -> bool:
+    """``name`` 是否是**本批次车牌**对应的临时封面 / 样图。
+
+    只认 ``<CARID>.png`` / ``<CARID>_sample_NNN.jpg``，且 ``CARID`` 必须在
+    ``registered_codes``（本批次交给 MovieExporter 的车牌）里；不按文件名形状猜。
+    旧实现用 ``^[A-Z0-9_-]+\\.png$`` 配 IGNORECASE，会把用户放在 staging 顶层的
+    ``poster.png`` / ``cover.png`` 也当成临时封面删掉——P0-1 改法要求「只删除本批
+    登记的临时文件」。
+
+    正常情况下这里不会命中：MovieExporter 的临时图落在 ``output_path`` 顶层、由它自己
+    清理（见 :func:`step3_scrape_from_paths`）。留着这一分支只为兜底早先版本遗留在
+    staging 的临时图。
+    """
+    carid = _temp_artifact_carid(name)
+    return carid is not None and carid in registered_codes
 
 
 def _count_videos(folder: Path) -> int:
@@ -454,11 +479,12 @@ def _count_videos(folder: Path) -> int:
         return 0
 
 
-def _cleanup_staging(staging: Path) -> None:
-    """step3 末尾兜底清理 staging（**只删可识别的临时文件 + 空目录**）：
+def _cleanup_staging(staging: Path, registered_codes: Collection[str] = ()) -> None:
+    """step3 末尾兜底清理 staging（**只删本批次车牌的临时文件 + 空目录**）：
 
     - 顶层文件（用户从回收站恢复的 / 之前漏移的视频本体）→ **保留**
-    - 顶层**可识别的临时产物**（``<CARID>.png`` / ``<CARID>_sample_NNN.jpg``）→ 删
+    - 顶层**本批次车牌的临时产物**（``<CARID>.png`` / ``<CARID>_sample_NNN.jpg``，
+      ``CARID`` 在 ``registered_codes`` 里）→ 删
     - 其它顶层文件 → 保留（不认识的文件不猜，让用户自查）
     - 任何子目录（月份桶 / 影片目录 / 恢复冲突残留）→ **绝不 rmtree**；
       自底向上只对"确认已空"的目录 ``rmdir``，非空一律保留并汇报
@@ -478,7 +504,7 @@ def _cleanup_staging(staging: Path) -> None:
             if leftover.suffix.lower() in VIDEO_EXTENSIONS:
                 logger.info(f"保留 staging 顶层视频: {leftover.name}")
                 continue
-            if _is_temp_artifact(leftover.name):
+            if _is_registered_temp_artifact(leftover.name, registered_codes):
                 leftover.unlink()
                 logger.info(f"已清理 staging 临时文件: {leftover.name}")
                 continue
@@ -558,7 +584,7 @@ async def workflow(
     **恢复路径**：如果 ``<output_path>/_staging/`` 已有视频文件（用户从
     NAS 回收站恢复 / 之前 workflow 跑过的残留 / 手动 cp 进去的），自动检测
     并跳过 step1+step2，直接用 staging 顶层的视频作为源跑 step3。step3 末尾
-    兜底清理只会删除可识别的临时文件和**已空**的目录，其余（含恢复冲突的
+    兜底清理只会删除本批次车牌的临时文件和**已空**的目录，其余（含恢复冲突的
     影片目录）一律保留并汇报。
     """
     logger.info("\n" + "=" * 60)

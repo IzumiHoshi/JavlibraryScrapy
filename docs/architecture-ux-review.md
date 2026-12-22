@@ -10,8 +10,8 @@
 
 | 条目 | 状态 | 落点 |
 |---|---|---|
-| P0-1 预演 / 恢复清理 | ✅ | `cli/workflow.py`：`--dry-run` 全程只读并打印恢复 / 冲突计划；`_cleanup_staging` 只删可识别临时产物与空目录（`rmdir`），冲突目录保留并汇报；`workflow()` 返回状态字典，`main()` 非零退出 |
-| P0-2 删除边界 | ✅ | `WantedService.delete_one`：先落盘标记再清目录；只在显式 `mw_root` 下、唯一匹配且不含视频（含 `.part`）时才 `rmtree`；支持 `?remove_assets=false` 只标记 |
+| P0-1 预演 / 恢复清理 | ✅ | `cli/workflow.py`：`--dry-run` 全程只读并打印恢复 / 冲突计划；`_cleanup_staging` 只删本批次车牌的临时产物与空目录（`rmdir`），冲突目录保留并汇报；`workflow()` 返回状态字典，`main()` 非零退出 |
+| P0-2 删除边界 | ✅ | `WantedService.delete_one`：**默认只标记**（§6③），先落盘标记；`?remove_assets=true` 才清目录，且只在显式 `mw_root` 下、唯一匹配且不含视频（含 `.part`）时才 `rmtree`，提交时重判；`GET …/delete-preview` 只读预演给出目标目录与文件数；前端删除确认框里「同时删除素材目录」默认不勾选 |
 | P0-3 候选写入 | ✅ | `wanted_refresh.py`：读错即停；`wanted_file_lock` + `merge_disk_changes` 三方合并（基线 / 刷新版 / 磁盘版），用户删除与新增不被覆盖；最终落盘失败 → `phase=error`；`cleanup_failed_unknown` 只清 JavBus 明确 404 且非 missing 的条目 |
 | P0-4 搬运改名 | ✅ | `cli/move_videos.py`：`move_large_file(dst=)` 接收完整目标；robocopy 改名走临时目录；小文件用 `xb` 独占创建，失败只清理自己写的半截目标 |
 | P1 改名后漏处理 | ✅ | `step2_clean_at_prefix_for_paths(renamed=)` 回传新路径，`workflow` 沿新路径进入 step3；未导出原因汇总 |
@@ -22,7 +22,7 @@
 | P1 任务提前完成 | ✅ | `ScrapeJob` 新增 `saving` 状态与 `save_failed`；互斥锁在写盘结束后释放；`POST /api/job/{id}/save` 只重写文件不联网；前端 `#job-alert` + 「重试保存」 |
 | P1 两个任务互相停止轮询 | ✅ | 新模块 `poller.js`（自调度、按代数作废在途回调、连续失败 10 次才停）；`refreshPoller` / `jobPoller` 独立 |
 | P1 NAS 不可用与无任务混淆 | ✅ | `/api/wanted` 增加 `nas_status`（`ok / unavailable / not_configured`），前端 `#nas-notice` 常驻提示 |
-| 三.1 整理前预览 | ✅ | `organize-confirm.js`：dry_run → `<dialog>` 展示目标 / 文件数 / 警告 / 保留项 / 计划 → 确认后执行；徽章改为可聚焦按钮 |
+| 三.1 整理前预览 | ✅ | `organize-confirm.js`：dry_run → `<dialog>` 展示目标 / 文件数 / 警告 / 保留项 / 计划 → 确认后先复核（重新预演，计划有变化则展示最新计划并要求重新确认）→ 执行；徽章改为可聚焦按钮 |
 | 三.2 选择范围 | ✅ | 「清本页」与「清全部 (N)」分开；计数显示「本页 X / 全部 Y」并提示作用范围 |
 | 三.3 结果留痕 | ✅ | `job-model.js` 统一 `retryCodes`（不含 local_skip）与 `summarizeJob`；`#job-summary` 常驻分类汇总 |
 | 四. 代码边界 | ◐ | 已抽出 `api.js`（错误解析）、`poller.js`、`job-model.js`、`organize-confirm.js`；`WantedService` 的写入口收敛到 `_commit_unlocked`。仓储层合并、跨进程写协调、CLI 与画廊共用 `plan → apply → receipt` 仍是后续工作 |

@@ -173,12 +173,21 @@ def run_scrape_job(
     handler = JobLogHandler(job)
     logging.getLogger().addHandler(handler)
     try:
-        root_dir = scratch_dir if scratch_dir is not None else Path(magnets_index).parent
-        spider = create_magnet_spider(job, root_dir, proxy)
-        logger.info(f"磁力抓取代理：{'已启用' if proxy else '未启用'}")
-        car_list = [(code, "") for code in job.codes]
-        logger.info(f"开始抓取 {len(car_list)} 个车牌的磁力链接")
-        asyncio.run(spider.crawl_and_process(car_list))
+        if job.codes:
+            root_dir = scratch_dir if scratch_dir is not None else Path(magnets_index).parent
+            spider = create_magnet_spider(job, root_dir, proxy)
+            logger.info(f"磁力抓取代理：{'已启用' if proxy else '未启用'}")
+            car_list = [(code, "") for code in job.codes]
+            logger.info(f"开始抓取 {len(car_list)} 个车牌的磁力链接")
+            asyncio.run(spider.crawl_and_process(car_list))
+        else:
+            # 全部命中 wanted 缓存（或都被本地库跳过）：没有任何要抓的车牌。
+            # 不建 spider、不开浏览器会话（crawl_and_process 对空列表照样会启动
+            # Chromium），直接写结果文件。
+            logger.info(
+                f"没有需要抓取的车牌（缓存 {len(job.extra_cached)} 条、"
+                f"本地跳过 {len(job.skipped)} 条），直接写结果文件"
+            )
         # 抓完不算完：结果文件写盘成功才 done
         job.status = "saving"
     except Exception as e:  # noqa: BLE001

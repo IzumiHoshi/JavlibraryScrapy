@@ -2,7 +2,7 @@
 本地影片库扫描与索引。
 
 扫描 Z:\\JAV（或配置指定的根目录），从每个含视频文件的目录中提取车牌与
-NFO 元数据，构建可前缀匹配的索引；落盘到 output/library_index.json。
+NFO 元数据，构建可按车牌做同片匹配的索引；落盘到 output/library_index.json。
 
 CLI 用法：
     uv run python -m javlibraryscrapy.cli.gallery  # 画廊服务（入口见 cli/gallery.py）
@@ -16,7 +16,7 @@ Import 用法：
     save_index(movies, stats, Path("output/library_index.json"), Path("Z:\\JAV"))
     data = load_index(Path("output/library_index.json"))
     idx = LibraryIndex.from_dict(data)
-    entry = idx.find_match("ABF-340")   # 双向前缀匹配
+    entry = idx.find_match("ABF-340")   # 同片匹配：精确 / 只差分隔符 / 版本后缀
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from threading import Event
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 # 项目根目录：见 javlibraryscrapy/_paths.py
 from javlibraryscrapy._paths import REPO_ROOT as ROOT  # noqa: E402
@@ -122,7 +122,7 @@ class ScanProgress:
 # ---- 工具函数 ----
 # 优先尝试的子版本车牌正则（保留 -C / -U / -2 等后缀）：
 # - find_car_bus 永远只返回主版本（ABF-340-C → ABF-340），但本地库需要保留子版本
-# - 本地库的子版本仍是合法电影，应独立索引；同时双向前缀匹配仍能命中
+# - 本地库的子版本仍是合法电影，应独立索引；同片匹配仍能把它们和主版本归为一部
 _SUBVERSION_RE = re.compile(r"^[A-Z][A-Z0-9]*-\d+(?:-[A-Z0-9]+)+")
 
 
@@ -441,10 +441,14 @@ def load_index(index_path: Path) -> Optional[Dict[str, Any]]:
 
 # ---- 索引包装 ----
 class LibraryIndex:
-    """包装 movies 字典，提供前缀匹配与列表查询。"""
+    """包装 movies 字典，提供同片匹配与列表查询。"""
 
     def __init__(self, movies: Dict[str, MovieEntry]):
         self._movies = movies
+        # 同片查找表（归一化车牌 → 键、基础车牌 → 键），首次查询时构建，upsert 后失效
+        self._lookup: Optional[
+            Tuple[Dict[str, List[str]], Dict[str, List[str]], Dict[str, int]]
+        ] = None
 
     @classmethod
     def empty(cls) -> "LibraryIndex":
@@ -493,6 +497,7 @@ class LibraryIndex:
     def upsert(self, entry: MovieEntry) -> None:
         """插入或更新单个条目（用于单个影片刷新后增量更新索引）。"""
         self._movies[entry.carid.upper()] = entry
+        self._lookup = None
 
     def find_match(self, target_code: str) -> Optional[MovieEntry]:
         """
@@ -508,32 +513,76 @@ class LibraryIndex:
 
         多个命中时优先更具体（更长）的条目。
         """
+        keys = self._same_movie_keys(target_code)
+        return self._movies[keys[0]] if keys else None
+
+    def _lookup_tables(
+        self,
+    ) -> Tuple[Dict[str, List[str]], Dict[str, List[str]], Dict[str, int]]:
+        """``(归一化车牌 → 键, 基础车牌 → 键, 键 → 加入顺序)``，惰性构建并缓存。
+
+        同片的两种情形各对应一张表：忽略分隔符后相等（:func:`_norm_code`），或基础
+        车牌相等（:func:`_base_code`）。有了这两张表，查同片不必每次扫完整个索引
+        ——``/api/wanted`` 的全局状态计数对每条 wanted 查一次，车牌不在库里时原先
+        每次都是全表扫描（实测 1224 条约 1.5 ms，且是在事件循环上同步算的）。
+        """
+        if self._lookup is None:
+            by_norm: Dict[str, List[str]] = {}
+            by_base: Dict[str, List[str]] = {}
+            rank: Dict[str, int] = {}
+            for i, key in enumerate(self._movies):
+                by_norm.setdefault(_norm_code(key), []).append(key)
+                base = _base_code(key)
+                if base:
+                    by_base.setdefault(base, []).append(key)
+                rank[key] = i
+            self._lookup = (by_norm, by_base, rank)
+        return self._lookup
+
+    def _same_movie_keys(self, target_code: str) -> List[str]:
+        """所有与 ``target_code`` 同片的索引键，按优先级排好：精确键最前，其余按
+        车牌长度降序（同长度按加入顺序）。:meth:`find_match` 取第一个，
+        :meth:`find_video_match` 取其中第一个有正片的。
+        """
         if not target_code:
-            return None
+            return []
         t = target_code.strip().upper()
         if not t:
-            return None
-        if t in self._movies:
-            return self._movies[t]
+            return []
+        by_norm, by_base, rank = self._lookup_tables()
+        merged: Dict[str, None] = {}  # 有序去重
+        for group in (by_norm.get(_norm_code(t), ()), by_base.get(_base_code(t), ())):
+            for key in group:
+                merged.setdefault(key)
+        if not merged:
+            return []
+        exact = t if t in self._movies else None
+        rest = sorted(
+            (key for key in merged if key != exact),
+            key=lambda key: (-len(key), rank[key]),
+        )
+        return ([exact] if exact is not None else []) + rest
 
-        best: Optional[MovieEntry] = None
-        best_len = -1
-        t_norm = _norm_code(t)
-        for local_code, entry in self._movies.items():
-            if _same_movie_code(t, t_norm, local_code):
-                if len(local_code) > best_len:
-                    best = entry
-                    best_len = len(local_code)
-        return best
+    def _iter_same_movie(self, target_code: str) -> Iterator[MovieEntry]:
+        """按 :meth:`_same_movie_keys` 的优先级遍历所有同片条目。"""
+        for key in self._same_movie_keys(target_code):
+            yield self._movies[key]
 
     def find_video_match(self, target_code: str) -> Optional[MovieEntry]:
         """同 :meth:`find_match`，但要求命中目录里**有正片**。
 
         「本地已有 / 已整理 / 抓取时跳过」都应该用这个：仅有海报 + NFO 的目录
         只是元数据（整理中途或手工放的素材），不代表用户拥有影片。
+
+        最佳命中没有正片时，继续在**其余同片条目**里找有正片的，而不是只看
+        最佳命中：精确键的目录只有资料、别名目录（``ABC-123-C``）有正片时，这部
+        片用户其实已经拥有（「精确或明确别名且有正片」）。查询走查找表，精确命中和
+        未命中都不需要扫索引。
         """
-        m = self.find_match(target_code)
-        return m if (m is not None and m.has_video) else None
+        for entry in self._iter_same_movie(target_code):
+            if entry.has_video:
+                return entry
+        return None
 
 
 _CODE_SEPARATORS = str.maketrans({"-": None, "_": None, " ": None})
@@ -545,14 +594,14 @@ def _norm_code(code: str) -> str:
     return code.translate(_CODE_SEPARATORS)
 
 
-def _same_movie_code(target: str, target_norm: str, local_code: str) -> bool:
-    if _norm_code(local_code) == target_norm:
-        return True
-    # 同一基础车牌的不同版本后缀：ABC-123-C / ABC-123-CH / ABC-123_uncensored
-    # 都属于 ABC-123；而 ABC-123 与 ABC-1234 的基础车牌不同 → 不是同一部
-    t_base = _BASE_CODE_RE.match(target)
-    l_base = _BASE_CODE_RE.match(local_code)
-    return bool(t_base and l_base and t_base.group(1) == l_base.group(1))
+def _base_code(code: str) -> str:
+    """基础车牌（``字母数字-数字`` 前缀）；取不到返回空串。
+
+    同一基础车牌的不同版本后缀：ABC-123-C / ABC-123-CH / ABC-123_uncensored 都属于
+    ABC-123；而 ABC-123 与 ABC-1234 的基础车牌不同 → 不是同一部。
+    """
+    m = _BASE_CODE_RE.match(code)
+    return m.group(1) if m else ""
 
 
 # ---- CLI ----

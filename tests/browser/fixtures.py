@@ -151,6 +151,10 @@ class GalleryMock:
         self.save_response: dict | None = None       # POST /api/job/<id>/save
         self.organize: dict | None = None            # {"dry": {...}, "apply": {...}}
         self.organize_calls: list[str] = []          # "dry" / "real"
+        self.organize_dry_queue: list[dict] = []     # dry_run 请求先弹出一个，用完回退到 organize["dry"]
+        self.delete_preview: dict | None = None      # GET /api/wanted/<code>/delete-preview
+        self.delete_result: dict | None = None       # POST /api/wanted/<code>/delete
+        self.delete_calls: list[str] = []            # "mark"（只标记）/ "remove"（带 remove_assets=true）
         self.nas_codes: dict | None = None           # 覆盖 /api/zspace/codes
         self.zspace_status: dict | None = None       # 覆盖 /api/zspace/status
         self.nas_status = "not_configured"           # /api/wanted.nas_status
@@ -225,6 +229,10 @@ class GalleryMock:
                 return
             query = parse_qs(url.query)
             job_match = re.fullmatch(r"/api/job/([^/]+)", path)
+            preview_match = re.fullmatch(r"/api/wanted/([^/]+)/delete-preview", path)
+            if preview_match and self.delete_preview is not None:
+                route.fulfill(json=self.delete_preview)
+                return
             if path == "/api/wanted/refresh-status" and self.refresh_failures > 0:
                 self.refresh_failures -= 1
                 route.fulfill(status=500, json={"detail": "fixture: 刷新状态服务不可用"})
@@ -267,7 +275,21 @@ class GalleryMock:
             if organize_match and self.organize is not None:
                 dry = parse_qs(url.query).get("dry_run") == ["true"]
                 self.organize_calls.append("dry" if dry else "real")
-                route.fulfill(json=self.organize["dry" if dry else "apply"])
+                payload = self.organize["dry" if dry else "apply"]
+                if dry and self.organize_dry_queue:
+                    payload = self.organize_dry_queue.pop(0)
+                route.fulfill(json=payload)
+                return
+            delete_match = re.fullmatch(r"/api/wanted/([^/]+)/delete", path)
+            if delete_match and self.delete_result is not None:
+                query = parse_qs(url.query)
+                if query.get("confirm") != ["true"]:
+                    route.fulfill(status=403, json={"detail": "删除操作必须显式确认"})
+                    return
+                self.delete_calls.append(
+                    "remove" if query.get("remove_assets") == ["true"] else "mark"
+                )
+                route.fulfill(json=self.delete_result)
                 return
             if path == "/api/wanted/batch-add" and self.pending_batch is None:
                 self.batch_codes = request.post_data_json["codes"]
