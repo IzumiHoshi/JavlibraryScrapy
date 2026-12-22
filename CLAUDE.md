@@ -73,7 +73,8 @@ pwsh scripts/Update-NasGalleryImage.ps1 [-Image ghcr.io/izumihoshi/javlibraryscr
 pwsh scripts/Update-NasGalleryImageIncremental.ps1 [-Ref HEAD] [-Container javlibraryscrapy-gallery] [-Image ghcr.io/izumihoshi/javlibraryscrapy:latest] [-BaseImage <本地镜像>] [-Port 8000] [-HealthTimeout 90] [-Force] [-BuildOnly] [-SkipHealthCheck] [-SkipPullTaskCheck]
 
 # 端到端工作流：移动大视频 → 去除 "@" 前缀 → 抓取
-uv run python -m javlibraryscrapy.cli.workflow <download_path> <intermediate_path> <output_path> [--min-size 500] [--preview]
+uv run python -m javlibraryscrapy.cli.workflow <download_path> <output_path> [--min-size 500] [--dry-run]
+# --dry-run 全程只读：只打印计划（含 _staging 恢复 / 目标冲突情况），不建目录、不移动、不改名、不删除
 
 # 按大小过滤移动视频（Windows 下 ≥100MB 文件使用 robocopy）
 uv run python -m javlibraryscrapy.cli.move_videos <source> <destination> [--min-size 500]
@@ -186,13 +187,16 @@ uv run python tests/integration/test_gallery_server_library.py # 离线跑画廊
     - **`output/` 仅承载临时数据**：服务日志（`.gallery_server.log`）、PID 文件（`.gallery_server.pid`）、封面缓存（`.cover_cache/`）、磁力抓取的 scratch 目录。**所有持久化文件都通过 .env 变量单独指定**：`MOSTWANTED_INDEX`（wanted JSON）/ `LIBRARY_INDEX`（本地库索引）/ `MAGNETS_INDEX`（磁力结果），不设时退回 `output/` 兜底。**zspace 配置全部走 .env 的 `ZSPACE_*`，运行时只读**（不再有 UI 编辑入口；改完重启服务）。
     - `MagnetSpider(JavbusSpider)` 覆写 `download_cover()` 返回 `None`（跳过封面下载）和 `process_movie()`（不落地 NFO/视频，只把磁力记录到 `ScrapeJob`）；`crawl_and_process` 要求 `[(car_id, video_path), ...]`，这里视频路径传空串占位。
     - 进度靠 `ScrapeJob` 状态机 + 一个临时挂到 root logger 的 `JobLogHandler` 实时回传日志。因为 `crawl_and_process` 按顺序处理且仅在成功时回调，"正在抓取 X" 取的是首个仍为 `pending` 的车牌；任务结束时残留的 `pending` 统一标记为 `failed`。
-    - 同一时刻只允许一个任务（第二次提交返回 409）；`code` 必须匹配 `[A-Z0-9_-]{2,32}` 才会被拼进 URL。
+    - 同一时刻只允许一个任务（第二次提交返回 409；`saving` 状态也算进行中）；`code` 必须匹配 `[A-Z0-9_-]{2,32}` 才会被拼进 URL。
+    - 全部车牌本地已有正片 → HTTP 200 + `{"outcome": "no_work", "error", "skipped"}`，**没有 `job_id`**，前端不启动轮询。
+    - 任务状态 `running → saving → done | error`；结果文件写盘失败时 `save_failed=true`，`POST /api/job/{id}/save` 只重写 `magnets.json` / `magnets_links.txt`、不重新联网。
+    - 「本地已有」统一用 `LibraryIndex.find_video_match`（命中目录必须含正片；仅有海报/NFO 的目录在 `/api/wanted` 里以 `local_meta_only=true` 区分）。
     - `/api/cover?url=` 用 `requests` + `.env` 代理在服务端拉封面并缓存到 `output/.cover_cache/`（`--image-proxy auto` 时，配了代理才启用）—— `pics.dmm.co.jp` 的图在部分网络下浏览器直连拿不到。
     - **单部刷新**（commit `0471157`）：`wanted_refresh` 路由对单条车牌重新拉 JAVBus，可保留已选状态、避免整页重抓。
     - **影片评论**（`scraping/javlibrary_reviews.py` + `services/reviews.py` + `routes/reviews.py`）：`GET /api/reviews/{carid}[?refresh=true]` 按需抓 JAVLibrary 的「使用者评论」(`videoreviews.php`) 与「使用者文章」(`videocomments.php`，逐页最多 10 页)，合并后过滤明显广告、纯链接、纯图片、空评论，再按 `scoreup` 降序（同赞数按日期、评论 id 降序）返回；结果在服务进程内缓存 30 分钟。wanted JSON 有影片 `id` 就直接用，没有（本地库卡片 / 手动添加）则走 `vl_searchbyid.php?keyword=<carid>` 搜索。抓取层显式 `trust_env=False`，避免系统 `HTTP_PROXY/HTTPS_PROXY` 覆盖 `.env` 的 `PROXY_JAVLIBRARY_ENABLED`（c99i.com 走 Clash 会 403，直连 200）。前端 `static/js/reviews.js` 提供 wanted / library 共用的评论弹窗，卡片上的「💬 评论」按钮触发。
     - **下载任务管理**（`cli/zspace_tasks.py` + `services/download_tasks.py`）：`/downloader/list` 默认只回最近 20 条（全量要传 `size=<total>`，`{"type":"loading"}` 只回未完成项）；删任务端点是 `POST /downloader/del`，必须 **form 编码** + `id`/`type` 字段（`ids`/`task_ids` 等写法一律 `N202003 参数错误`），而且**只删任务、不删文件**。僵尸判定只看磁盘事实：未完成 +（下载目录已不存在 或 目录内超过 N 小时没写入），已完成任务永不动。
   - 页面入口在 `src/javlibraryscrapy/static/index.html`，由 `app.py` 的 `StaticFiles` 挂载在 `/static/` 提供；`pages.py` 的 4 个 GET 路由（`/`、`/index.html`、`/wanted`、`/library`）统一返回同一份 `index.html`（`FileResponse`，浏览器 `If-Modified-Since` 自动 304，改完前端文件刷新即生效，不需重启服务）。模板同时承载 `/wanted`（爬取结果）和 `/library`（本地库）双页面 + 顶部导航 + 海报灯箱（commit `0471157` 的双页面灯箱指 wanted/library 两个页面共用一个灯箱组件）。
-  - 前端拆分为零构建的原生 ES modules（`src/javlibraryscrapy/static/js/`）：`main.js` 入口根据 `location.pathname` 路由；通用工具 `utils.js`、月份选择器 `month-picker.js`、Tooltip `tooltip.js`、多图灯箱 `lightbox.js`、评论弹窗 `reviews.js` 是双页面共用叶子；`wanted.js` / `library.js` 是页面初始化（各自 ~400 / ~870 行，单函数闭包持有本地状态）。CSS 拆为 `app.css`（变量 + 布局 + 组件）+ `responsive.css`（触屏/窄屏 `@media`）。
+   - 前端拆分为零构建的原生 ES modules（`src/javlibraryscrapy/static/js/`）：`main.js` 入口根据 `location.pathname` 路由；通用工具 `utils.js`、接口错误解析 `api.js`、任务快照/汇总 `job-model.js`、任务轮询 `poller.js`、整理预览确认 `organize-confirm.js`、月份选择器 `month-picker.js`、Tooltip `tooltip.js`、多图灯箱 `lightbox.js`、评论弹窗 `reviews.js` 是共用叶子；`wanted.js` / `library.js` 是页面初始化（单函数闭包持有本地状态）。CSS 拆为 `app.css`（变量 + 布局 + 组件）+ `responsive.css`（触屏/窄屏 `@media`）。
 
 > `scripts/README.md` 引用的 `scripts/workflow.py` 不存在 —— 工作流位于 `src/javlibraryscrapy/cli/workflow.py`。`scripts/` 下只有 PowerShell 脚本：
 > - `Start-GalleryServer.ps1` —— FastAPI 画廊的后台启停 / 探活（PID + 端口双定位，日志写到 `output/.gallery_server.log`）。
@@ -203,12 +207,14 @@ uv run python tests/integration/test_gallery_server_library.py # 离线跑画廊
 
 ### `src/javlibraryscrapy/cli/workflow.py`（权威的端到端流水线）
 
-三步流程：
-1. `step1_move_videos()` — 用 `shutil.move`（不用 robocopy）将 `download_path` 中所有 ≥`--min-size` MB 的文件移动到 `intermediate_path`。
-2. `step2_clean_at_prefix()` — 去除 `intermediate_path` 中文件名的 `@` 前缀（`--preview` 模式下仅记录）。
-3. `step3_scrape()` — 子类化 `JavbusSpider` 以重写 `process_movie()`：每个车牌在 `output_path` 下有独立的子目录 `<CARID> <title>`，视频被移入、写入 NFO，封面被复制为 `fanart.png` 然后裁剪为 `poster.png`。
+三步流程（视频先落到 `<output_path>/_staging/`，最终按月份桶 `<output_path>/<YYYY-MM>/<CARID> <title>/` 落地，由 `MovieExporter` 完成）：
+1. `step1_move_videos()` — 用 `shutil.move` 将 `download_path` 中所有 ≥`--min-size` MB 的文件移动到 `_staging/` 顶层，清掉变空的原父目录；返回路径列表。
+2. `step2_clean_at_prefix_for_paths()` — 去掉这批文件名的 `@` 前缀，通过 `renamed={旧路径: 新路径}` 把新路径交回调用方（**必须沿新路径继续**，否则 step3 整批跳过）。
+3. `step3_scrape_from_paths()` — 识别车牌后交给 `MovieExporter(output_root=output_path, bucket_by_month=True)`。
 
-`--preview` 仅执行步骤 1–2，到抓取步骤前停止。
+**恢复路径**：`_staging/` 顶层已有视频、或月份桶里有"已完整影片目录"时跳过 step1/2，先把完整目录搬回 `output_path`（目标已存在则**保留在 staging 并汇报**）。
+
+**安全约束**：`--dry-run` 全程只读；`_cleanup_staging()` 只删可识别的临时产物（`<CARID>.png` / `<CARID>_sample_NNN.jpg`）和**确认已空**的目录（`rmdir`），绝不 `rmtree` 非空目录。`workflow()` 返回 `{"status": dry_run|done|no_videos|nothing_exported|error, ...}`，`main()` 据此返回非零退出码。
 
 ### 本地影片库（`src/javlibraryscrapy/library/scanner.py` + `javlibraryscrapy.cli.gallery` 集成）
 
@@ -216,7 +222,8 @@ uv run python tests/integration/test_gallery_server_library.py # 离线跑画廊
 
 - `src/javlibraryscrapy/library/scanner.py` — 独立模块，提供：
   - `scan_library(root)` — 递归扫描 `root`（策略：遇到任一含视频文件的目录就停止深入），返回 `(Dict[carid, MovieEntry], ScanStats)`
-  - `LibraryIndex` — 索引包装类；`find_match(code)` 实现**双向前缀匹配**（`a.startswith(b) or b.startswith(a)`），优先返回更具体（更长）的命中
+  - `LibraryIndex` — 索引包装类；`find_match(code)` 判定"同片"：精确 / 忽略分隔符相等（`IPX688` ↔ `IPX-688`）/ 同一基础车牌（`字母数字-数字`）的不同版本（`ABC-123` ↔ `ABC-123-C`、`ABC-123-CH`）；`ABC-123` 与 `ABC-1234` **不算**同片。`find_video_match(code)` 额外要求命中目录含正片，画廊里"本地已有 / 已整理 / 抓取跳过"都用它。
+  - `scan_library()` 在根目录不可读 / 子目录遍历失败时把错误写进 `ScanStats.errors`；`GalleryState._run_rescan` 遇到 errors **不替换已有索引**（只在没有旧索引时落盘），错误通过 `/api/library/status` 暴露。
   - `save_index` / `load_index` — 原子写入 + 加载 `output/library_index.json`（schema_version=1）
   - CLI：`uv run python -m javlibraryscrapy.library.scanner --root Z:\JAV`
 - 画廊集成（实际逻辑在 `src/javlibraryscrapy/server/` 包）：

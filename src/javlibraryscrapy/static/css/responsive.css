@@ -95,10 +95,16 @@
   .panel-foot button,
   .result button,
   .rv-head-actions button,
+  .banner-close,
+  .job-alert button,
   #gallery-lb .glb-header .glb-close {
     min-width: 44px;
     min-height: 44px;
   }
+  .job-alert {
+    flex-wrap: wrap;
+  }
+  .job-alert > span { flex-basis: 100%; }
   .panel-body {
     min-height: 0;
     overscroll-behavior: contain;
@@ -718,3 +724,16 @@ main#grid {
   margin-top: 12px;
 }
 .dialog-actions button { min-height: 44px; }
+
+/* 整理预览确认框：窄屏铺满宽度、留安全区；正文与 plan 各自限高可滚动。 */
+#organize-confirm {
+  max-height: calc(100dvh - max(24px, env(safe-area-inset-top)) - max(24px, env(safe-area-inset-bottom)));
+}
+@media (width < 600px) {
+  #organize-confirm {
+    width: calc(100% - var(--inset-left) - var(--inset-right) - 8px);
+    padding: max(14px, env(safe-area-inset-top)) 14px max(14px, env(safe-area-inset-bottom));
+  }
+  .organize-body { max-height: 55dvh; }
+  .organize-plan { max-height: 24dvh; }
+}

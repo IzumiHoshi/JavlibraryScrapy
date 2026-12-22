@@ -85,14 +85,6 @@ async def refresh_library_movie(
         except OSError as e:
             emit(logging.WARNING, f"清理陈旧文件失败：{stale} ({e})")
 
-    # 清理旧的 poster/folder/cover/fanart（多种扩展名 + .jpg 等），避免新旧并存
-    for pattern in (COVER_NAMES | FANART_NAMES):
-        for p in folder.glob(pattern):
-            try:
-                p.unlink()
-            except OSError:
-                pass
-
     url = f"{javbus_url}{carid}"
     emit(logging.INFO, f"开始刷新 {carid}：{url}")
 
@@ -125,6 +117,14 @@ async def refresh_library_movie(
         poster_path = folder / "poster.png"
 
         if cover and Path(cover).exists():
+            # 新封面已经落到临时文件，这时才清理旧的 poster/folder/cover/fanart
+            # （多种扩展名）。抓取失败 / 封面 403 时旧封面原样保留，不会被先删掉。
+            for pattern in (COVER_NAMES | FANART_NAMES):
+                for p in folder.glob(pattern):
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
             rename(Path(cover), fanart_path)
             try:
                 split_poster_from_fanart(fanart_path, poster_path)
@@ -132,7 +132,7 @@ async def refresh_library_movie(
             except Exception as e:  # noqa: BLE001
                 emit(logging.WARNING, f"封面裁剪失败（仅 fanart 已写入）：{e}")
         else:
-            emit(logging.WARNING, "未下载到封面（CDN 403 / 解析失败？）")
+            emit(logging.WARNING, "未下载到封面（CDN 403 / 解析失败？），已保留旧封面")
 
         # 下载 samples：info["samples"] 是 JAVBus 樣品瀑布流 URL 列表。
         # download_samples() 落到 <carid>_sample_NNN.jpg（临时命名），caller

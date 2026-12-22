@@ -77,7 +77,7 @@ def write_job_outputs(
     results = job.results()  # 仅本次任务实际抓取的 codes
 
     def annotate(r: Dict[str, Any]) -> Dict[str, Any]:
-        match = library_index.find_match(r["code"]) if library_index else None
+        match = library_index.find_video_match(r["code"]) if library_index else None
         return {
             **r,
             "local_exists": match is not None,
@@ -96,7 +96,7 @@ def write_job_outputs(
 
     # 加入被跳过的 codes（status=local_skip，无 magnet）
     for code in job.skipped:
-        match = library_index.find_match(code) if library_index else None
+        match = library_index.find_video_match(code) if library_index else None
         items.append(
             {
                 "code": code,
@@ -179,13 +179,16 @@ def run_scrape_job(
         car_list = [(code, "") for code in job.codes]
         logger.info(f"开始抓取 {len(car_list)} 个车牌的磁力链接")
         asyncio.run(spider.crawl_and_process(car_list))
-        job.status = "done"
+        # 抓完不算完：结果文件写盘成功才 done
+        job.status = "saving"
     except Exception as e:  # noqa: BLE001
         logger.error(f"抓取任务失败：{e}")
         job.status = "error"
         job.error = str(e)
     finally:
         job.finalize()
+        if job.status == "running":
+            job.status = "saving"
         try:
             job.outputs = write_job_outputs(
                 job,
@@ -195,5 +198,36 @@ def run_scrape_job(
             )
         except Exception as e:  # noqa: BLE001
             logger.error(f"写入结果文件失败：{e}")
+            job.save_failed = True
             job.error = job.error or f"写入结果文件失败：{e}"
+            job.status = "error"
         logging.getLogger().removeHandler(handler)
+        if job.status == "saving":
+            job.status = "done"
+
+
+def retry_save_job(
+    job: ScrapeJob,
+    magnets_index: Path,
+    javbus_url: str,
+    library_index: Optional[LibraryIndex] = None,
+) -> Dict[str, Any]:
+    """抓取已完成但结果文件写盘失败时，**不重新联网**、只重写结果文件。
+
+    调用方需确认 ``job.status`` 不在 running / saving。
+    """
+    job.status = "saving"
+    try:
+        job.outputs = write_job_outputs(
+            job, magnets_index, javbus_url, library_index=library_index
+        )
+    except Exception as e:  # noqa: BLE001
+        job.save_failed = True
+        job.error = f"写入结果文件失败：{e}"
+        job.status = "error"
+        raise
+    job.save_failed = False
+    job.error = None
+    job.status = "done"
+    logger.info(f"任务 {job.id} 结果文件已补写：{job.outputs}")
+    return job.snapshot()

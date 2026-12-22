@@ -139,7 +139,9 @@ async def cmd_list(args: argparse.Namespace) -> int:
         raise SystemExit(f"读取下载任务失败：{e}")
     tasks = (res.get("data") or {}).get("list") or []
     if not args.all:
-        tasks = [t for t in tasks if not t.get("isFinished")]
+        # 用服务层同一口径（as_bool + completeSize>=totalSize）：NAS 把 isFinished
+        # 回成字符串 "false" 时，``not "false"`` 会把未完成任务误判成已完成
+        tasks = [t for t in tasks if not is_task_finished(t)]
     if args.json:
         Path(args.json).write_text(
             json.dumps(tasks, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -162,7 +164,7 @@ async def cmd_prune(args: argparse.Namespace) -> int:
     except ZSpaceError as e:
         raise SystemExit(f"读取下载任务失败：{e}")
 
-    tasks = [t for t in (res.get("data") or {}).get("list") or [] if not t.get("isFinished")]
+    tasks = [t for t in (res.get("data") or {}).get("list") or [] if not is_task_finished(t)]
     zombies = []
     for t in tasks:
         view = inspect_task(t, root)

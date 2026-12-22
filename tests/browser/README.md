@@ -63,9 +63,14 @@ PLAYWRIGHT_CHROMIUM_EXECUTABLE=/path/to/chromium \
 | library 后台任务 | 3 | 刷新库运行/完成；补齐启动后菜单不关闭、停止按钮可点、收起时圆点存在且正常状态轮询不覆盖进度、取消 POST 恰好一次、完成后恢复；刷新页面可恢复后台任务 |
 | 月份选择器 | 4 | 双页面 × 280/1440；12 月份格、计数、空月禁用、跨年导航（未选择时）、ARIA、键盘打开/Escape/焦点、选择/未知/清除、URL 和实际列表过滤 |
 | 深浅色 | 4 | 双页面 × 280/1440；系统主题切换后 computed style 实际变化、正文/卡片文字对比度 ≥ 4.5:1、深色下菜单与布局仍正常 |
-| 搜索、选中、海报开关 | 2 | 搜索实际服务端模拟过滤、批量选择/清空、底部抓取按钮显示与状态；海报模糊开关跨导航/重载 localStorage 持久化 |
-| **浏览器合计** | **43** | 每个用例使用独立浏览器 context，失败生成 trace |
-| fixture 契约 | 6 | 真实临时目录/扫描索引、月份及列表契约、静态文件来源、NAS 禁用/未知 URL 拒绝、批量请求释放、取消状态机 |
+| 搜索、选中、海报开关 | 2 | 搜索实际服务端模拟过滤、批量选择（全选 / 清本页 / 反选）、底部抓取按钮显示与状态；海报模糊开关跨导航/重载 localStorage 持久化 |
+| wanted 选择范围 | 1 | 预置跨页选中：「已选 本页 X / 全部 Y」与作用范围提示、「清本页」只清当前页、「清全部 (N)」清空集合且 N=0 禁用、localStorage 同步 |
+| wanted 抓取任务 | 2 | `outcome=no_work`（无 job_id）不提示已提交、不轮询、按钮复位并可立即再提交；`running → saving → done+save_failed`：saving 仍禁用、汇总行常驻、醒目提示、重试保存只发一次 POST、「重试失败项」计数不含 local_skip |
+| wanted 刷新轮询容错 | 1 | `/api/wanted/refresh-status` 连续失败显示「状态未知，重连中…」、恢复后继续；连续 10 次后停止并复位「手动刷新」 |
+| wanted 整理预览确认 | 1 | 徽章为可聚焦按钮；点击先 `dry_run`，确认框聚焦「取消」、Esc 取消不执行且焦点回徽章；确认后只发一次真实请求，卡片变「已整理」 |
+| wanted NAS 提示 / 仅资料 | 1 | `nas_status=unavailable` 常驻提示（≥40px 关闭按钮、可关闭、下次 load 重判）；`local_meta_only` 显示「📄 仅资料」，有正片时不显示 |
+| **浏览器合计** | **49** | 每个用例使用独立浏览器 context，失败生成 trace |
+| fixture 契约 | 7 | 真实临时目录/扫描索引、月份及列表契约、静态文件来源、NAS 禁用/未知 URL 拒绝、批量请求释放、取消状态机；`/api/wanted.nas_status`、`/api/scrape`（含 no_work）、`/api/job/*` 快照队列与重试保存、organize dry_run 分流、刷新状态 5xx 注入 |
 
 宽度 <600px 的矩阵用例带触控/移动设备仿真，280/320 高度 640px，
 其余窄屏高度 844px，宽屏高度 900px；折叠屏用例另含 1440 宽触控情况。
@@ -84,6 +89,10 @@ PLAYWRIGHT_CHROMIUM_EXECUTABLE=/path/to/chromium \
 - 以当前 server routes 的字段为准，模拟列表、月份、NAS 状态和任务端点；
   批量添加使用显式 pending → resolve，补齐/刷新由测试控制每次轮询的状态，
   不用固定 sleep，不调用真实任务。
+- wanted 任务相关端点默认不配置即拒绝（fail-closed），测试按需设置：
+  `mock.scrape_response`、`mock.job_snapshots`（按顺序弹出，最后一个重复）、
+  `mock.save_response`、`mock.organize={"dry":…,"apply":…}`、`mock.nas_codes` /
+  `mock.zspace_status` / `mock.nas_status` 覆盖、`mock.refresh_failures` 注入连续 5xx。
 - API 白名单以 method + path 匹配，所有未知 HTTP/外部地址拒绝并使测试失败；
   禁用 service worker，拦截 WebSocket，不使用 route.continue_ / route.fetch。
   NAS 状态始终 configured=false，图片为内嵌无内容占位图。
@@ -109,3 +118,7 @@ PLAYWRIGHT_CHROMIUM_EXECUTABLE=/path/to/chromium \
 - 源码静态检查发现：month-picker.js 在已选择具体年月时的 render() 会以所选年重置
   popupYear，可能影响带筛选跨年浏览；本补丁的跨年导航断言安排在未选择月份时。
   此问题需浏览器复现及单独修复后再新增对应回归断言，不在本次测试补丁内改生产文件。
+- 交互改造批次（任务观察器 / 整理预览确认 / 选择范围 / NAS 提示）：fixture 契约 7 个用例
+  全部通过；浏览器用例可加载、发现 49 个。本机沙箱内 Chromium 无法创建 message-only
+  window（ACCESS_DENIED），浏览器用例需在宿主机或 CI 执行。前端接线另用 linkedom +
+  假 API 做了离线冒烟（临时脚本，不入库）。

@@ -11,15 +11,22 @@
 
 步骤 1/2/3 之间用内部变量传递"刚移来的文件路径列表"；最终输出按 release_date
 月份桶布局，跟 ``LIBRARY_ROOT/<YYYY-MM>/...`` 一致。
+
+安全约束（见 docs/architecture-ux-review.md P0-1）：
+  - ``--dry-run`` 全程只读：不建目录、不搬恢复目录、不抓取、不清理。
+  - ``_cleanup_staging`` 只删"可识别的临时文件"和"确认已空的目录"，绝不递归
+    删除非空目录；目标冲突 / 移动失败的影片目录一律保留并汇报。
 """
 
 import argparse
 import asyncio
 import logging
 import os
+import re
 import shutil
 from pathlib import Path
 import sys
+from typing import Optional
 
 from dotenv import load_dotenv
 from javlibraryscrapy._paths import REPO_ROOT as _project_root
@@ -232,7 +239,8 @@ def step1_move_videos(
     logger.info(f"  最小文件大小: {min_size_mb} MB")
     logger.info("=" * 50)
 
-    output_path.mkdir(parents=True, exist_ok=True)
+    if not dry_run:
+        output_path.mkdir(parents=True, exist_ok=True)
     staging = output_path / _STAGING_DIR
     files = find_video_files(download_path, min_size_mb)
 
@@ -289,7 +297,11 @@ def step1_move_videos(
     return moved_paths
 
 
-def step2_clean_at_prefix_for_paths(files: list[Path]) -> int:
+def step2_clean_at_prefix_for_paths(
+    files: list[Path],
+    *,
+    renamed: Optional[dict[Path, Path]] = None,
+) -> int:
     """步骤2：对指定文件列表去 ``@`` 前缀。
 
     只处理传入的 ``files``（step1 刚移来的视频），不扫整个 output 目录——
@@ -297,6 +309,9 @@ def step2_clean_at_prefix_for_paths(files: list[Path]) -> int:
 
     文件名不含 ``@`` 时跳过；目标已存在时自动追加 ``_N`` 后缀。
     返回实际清理（重命名）成功的文件数。
+
+    ``renamed``：可选的输出字典，记录 ``旧路径 → 新路径``，调用方必须用它
+    更新自己的路径列表（否则后续步骤仍拿着已经不存在的旧路径）。
     """
     logger.info("=" * 50)
     logger.info("步骤2：清理文件名 (@ 前缀)")
@@ -322,6 +337,8 @@ def step2_clean_at_prefix_for_paths(files: list[Path]) -> int:
             src.rename(dst)
             logger.info(f"已重命名: {src.name} → {dst.name}")
             cleaned += 1
+            if renamed is not None:
+                renamed[src] = dst
         except Exception as e:
             logger.error(f"重命名失败: {src.name} - {e}")
             failed += 1
@@ -361,14 +378,15 @@ async def step3_scrape_from_paths(
     skipped = 0
     for path in source_paths:
         if not path.is_file():
-            # step1 已移走，但被外部脚本删了；不影响其他视频
+            # step1 已移走，但被外部脚本删了 / 上一步改名后路径未更新；不影响其他视频
+            logger.warning(f"跳过（文件已不存在）: {path}")
             skipped += 1
             continue
         car_id = find_car_bus(path.name.upper(), _LIST_SUREN_CAR)
         if car_id:
             cars.append((car_id, str(path)))
         else:
-            logger.warning(f"无法从文件名提取车牌：{path.name}")
+            logger.warning(f"跳过（无法从文件名提取车牌）: {path.name}")
             skipped += 1
 
     if not cars:
@@ -410,50 +428,104 @@ async def step3_scrape_from_paths(
         f"削刮完成：written={stats['written']}，failed={stats['failed']}，"
         f"magnets_ok={stats['magnets_collected']}"
     )
+    if skipped:
+        logger.warning(
+            f"有 {skipped} 个文件未能导出（见上方「跳过」原因），已原样保留在 {_STAGING_DIR}/"
+        )
     return stats["written"] > 0
 
 
-def _cleanup_staging(staging: Path) -> None:
-    """step3 末尾兜底清理 staging（保守版）：
+_TEMP_COVER_RE = re.compile(r"^[A-Z0-9_-]+\.png$", re.IGNORECASE)
+_TEMP_SAMPLE_RE = re.compile(r"^[A-Z0-9_-]+_sample_\d+\.jpg$", re.IGNORECASE)
 
-    - 月份桶子目录（``YYYY-MM/``）是 MovieExporter 写的框架 → **删**
+
+def _is_temp_artifact(name: str) -> bool:
+    """MovieExporter 的临时封面 / 样图：``<CARID>.png`` / ``<CARID>_sample_NNN.jpg``。"""
+    return bool(_TEMP_COVER_RE.match(name) or _TEMP_SAMPLE_RE.match(name))
+
+
+def _count_videos(folder: Path) -> int:
+    try:
+        return sum(
+            1 for p in folder.rglob("*")
+            if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
+        )
+    except OSError:
+        return 0
+
+
+def _cleanup_staging(staging: Path) -> None:
+    """step3 末尾兜底清理 staging（**只删可识别的临时文件 + 空目录**）：
+
     - 顶层文件（用户从回收站恢复的 / 之前漏移的视频本体）→ **保留**
-    - 顶层非视频文件（cover temp / sample temp 等）→ 删
-    - 如果最后 staging 只剩用户恢复的顶层视频文件，**不删 staging 自身**，
-      让用户看到自己恢复的数据没有被 workflow 二次清掉
-    - 如果 staging 已空（含只有用户视频被保留）→ 删 staging 自身
+    - 顶层**可识别的临时产物**（``<CARID>.png`` / ``<CARID>_sample_NNN.jpg``）→ 删
+    - 其它顶层文件 → 保留（不认识的文件不猜，让用户自查）
+    - 任何子目录（月份桶 / 影片目录 / 恢复冲突残留）→ **绝不 rmtree**；
+      自底向上只对"确认已空"的目录 ``rmdir``，非空一律保留并汇报
+    - staging 自身只有空了才删
+
+    历史事故：旧版按目录名 ``^\\d{4}-\\d{2}$`` 直接 rmtree 月份桶，而恢复路径
+    遇到目标冲突时影片目录（含正片）会留在 staging 的月份桶里，被一并删掉。
     """
-    import re as _re
     if not staging.exists():
         return
-    video_exts = {".mp4", ".mkv", ".avi", ".mov", ".flv", ".wmv", ".webm", ".m4v", ".ts", ".mpg", ".mpeg", ".3gp"}
+
+    # 1) 顶层：删临时产物，其余保留
     for leftover in staging.iterdir():
         try:
-            if leftover.is_file():
-                # 顶层视频文件（用户恢复）→ 保留；其它临时文件 → 删
-                if leftover.suffix.lower() in video_exts:
-                    logger.info(f"保留 staging 视频: {leftover.name}")
-                    continue
+            if not leftover.is_file():
+                continue
+            if leftover.suffix.lower() in VIDEO_EXTENSIONS:
+                logger.info(f"保留 staging 顶层视频: {leftover.name}")
+                continue
+            if _is_temp_artifact(leftover.name):
                 leftover.unlink()
+                logger.info(f"已清理 staging 临时文件: {leftover.name}")
                 continue
-            if leftover.is_dir() and _re.match(r"^\d{4}-\d{2}$", leftover.name):
-                # MovieExporter 写的月份桶子目录框架 → 删
-                shutil.rmtree(leftover)
-                continue
-            # 其它子目录（不认识的格式）→ 留，让用户自查
-            logger.info(f"保留 staging 未知子目录: {leftover}")
+            logger.info(f"保留 staging 未识别文件: {leftover.name}")
         except OSError as e:
             logger.warning(f"清理 staging 残留失败 {leftover}: {e}")
-    # 如果 staging 已空，删 staging 自身；否则保留（让用户看到自己恢复的）
+
+    # 2) 子目录：自底向上只删空目录（rmdir 非空会抛 OSError → 保留）
+    dirs: list[Path] = []
+    for dirpath, dirnames, _filenames in os.walk(staging):
+        dirs.append(Path(dirpath))
+    for d in sorted(dirs, key=lambda p: len(p.parts), reverse=True):
+        if d == staging:
+            continue
+        try:
+            d.rmdir()
+            logger.info(f"已删除空目录: {d}")
+        except OSError:
+            pass
+
+    # 3) 汇报仍然保留的内容（含视频数的目录最值得用户关注）
     try:
-        next(staging.iterdir())
-        logger.info("staging 仍有内容，保留 staging/")
-    except StopIteration:
+        leftovers = list(staging.iterdir())
+    except OSError:
+        return
+    if not leftovers:
         try:
             staging.rmdir()
             logger.info("staging 已空，已删 staging/")
         except OSError:
             pass
+        return
+    kept_videos = 0
+    for item in leftovers:
+        if item.is_dir():
+            n = _count_videos(item)
+            kept_videos += n
+            logger.warning(
+                f"保留 staging 子目录 {item.name}/"
+                + (f"（内含 {n} 个视频，请人工处理）" if n else "（非空，请人工处理）")
+            )
+        elif item.suffix.lower() in VIDEO_EXTENSIONS:
+            kept_videos += 1
+    logger.info(
+        f"staging 仍有 {len(leftovers)} 项未清理"
+        + (f"，其中 {kept_videos} 个视频未导出，已原样保留" if kept_videos else "")
+    )
 
 
 async def workflow(
@@ -469,7 +541,16 @@ async def workflow(
         download_path: 下载目录（含所有子目录里的视频）
         output_path: 最终输出目录（每部影片 → <CARID> <title>/）
         min_size_mb: 最小文件大小 (MB)
-        dry_run: 完全只读模式（步骤1 只打印计划不实际改文件 + 跳过步骤2/3）
+        dry_run: **完全只读**模式：不建目录、不搬恢复目录、不改名、不抓取、
+            不清理；只打印计划（含 staging 恢复情况与目标冲突）。
+
+    Returns:
+        ``{"status": str, ...}``，``status`` 取值：
+          - ``"dry_run"``：预演完成（无副作用）
+          - ``"no_videos"``：没有可处理的视频
+          - ``"nothing_exported"``：有视频但没有任何一部导出成功
+          - ``"error"``：下载目录不存在
+          - ``"done"``：step3 跑完（含部分失败，详见 ``written/failed``）
 
     注意：CLI 不再有独立的 intermediate_path 步骤。视频临时落到 ``output_path``
     顶层（保留原名），step2/3 通过内部 ``moved_paths`` 列表精准处理这一批视频。
@@ -477,25 +558,51 @@ async def workflow(
     **恢复路径**：如果 ``<output_path>/_staging/`` 已有视频文件（用户从
     NAS 回收站恢复 / 之前 workflow 跑过的残留 / 手动 cp 进去的），自动检测
     并跳过 step1+step2，直接用 staging 顶层的视频作为源跑 step3。step3 末尾
-    兜底清理也会**保留** staging 顶层的视频文件（只清月份桶子目录框架和
-    零星临时文件），避免事故复现。
+    兜底清理只会删除可识别的临时文件和**已空**的目录，其余（含恢复冲突的
+    影片目录）一律保留并汇报。
     """
-    if not download_path.exists():
-        logger.error(f"下载目录不存在: {download_path}")
-        return
-
-    output_path.mkdir(parents=True, exist_ok=True)
-    staging = output_path / _STAGING_DIR
-
     logger.info("\n" + "=" * 60)
-    logger.info("JAVBus 工作流开始" + ("（DRY-RUN）" if dry_run else ""))
+    logger.info("JAVBus 工作流开始" + ("（DRY-RUN，全程只读）" if dry_run else ""))
     logger.info(f"下载目录:   {download_path}")
     logger.info(f"最终目录:   {output_path}")
     logger.info("=" * 60)
 
-    # 恢复路径：检测 _staging 已有内容 → 跳过 step1+step2，直接用 staging 顶层视频
+    if not download_path.exists():
+        logger.error(f"下载目录不存在: {download_path}")
+        return {"status": "error", "reason": "download_path_missing"}
+
+    staging = output_path / _STAGING_DIR
     existing_videos = _collect_staging_videos(staging)
     completed_dirs = _collect_completed_movie_dirs(staging)
+    conflicts = [d for d in completed_dirs if (output_path / d.parent.name / d.name).exists()]
+
+    if dry_run:
+        # ---- 预演：只读，任何副作用都不允许 ----
+        if existing_videos or completed_dirs:
+            logger.info(
+                f"⚠ _staging 已有内容：{len(existing_videos)} 个顶层视频 + "
+                f"{len(completed_dirs)} 个已完整影片目录"
+            )
+            for d in completed_dirs:
+                if d in conflicts:
+                    logger.info(f"[DRY-RUN] 影片目录目标已存在，正式运行时会保留在 staging：{d}")
+                else:
+                    logger.info(f"[DRY-RUN] 正式运行会恢复影片目录到：{output_path / d.parent.name / d.name}")
+            if existing_videos:
+                logger.info(f"[DRY-RUN] 正式运行会跳过步骤1/2，直接用上述顶层视频跑步骤3")
+        else:
+            step1_move_videos(download_path, output_path, min_size_mb, dry_run=True)
+        logger.info("DRY-RUN 结束：未创建目录、未移动 / 改名 / 删除任何文件")
+        return {
+            "status": "dry_run",
+            "staging_videos": len(existing_videos),
+            "staging_completed_dirs": len(completed_dirs),
+            "staging_conflicts": len(conflicts),
+        }
+
+    output_path.mkdir(parents=True, exist_ok=True)
+
+    # 恢复路径：检测 _staging 已有内容 → 跳过 step1+step2，直接用 staging 顶层视频
     if existing_videos or completed_dirs:
         logger.info(
             f"⚠ 检测到 _staging 已有内容：{len(existing_videos)} 个顶层视频 + "
@@ -505,37 +612,52 @@ async def workflow(
         if completed_dirs:
             moved_completed = _move_completed_movie_dirs(completed_dirs, output_path)
             logger.info(f"→ 已恢复 {len(moved_completed)} 部完整影片到月份桶")
+            leftover = [d for d in completed_dirs if d.exists()]
+            for d in leftover:
+                logger.warning(
+                    f"恢复失败 / 目标已存在，已保留在 staging（不会删除，请人工处理）：{d}"
+                )
         if existing_videos:
             logger.info(
                 f"→ 跳过 step1+step2，直接用 {len(existing_videos)} 个 _staging 顶层视频跑 step3"
             )
             moved_paths = existing_videos
         else:
-            # 没有顶层视频可处理（只有完整子目录）→ 全跑完了
+            # 没有顶层视频可处理（只有完整子目录）→ 恢复完即结束
             logger.info("→ 无顶层视频需要处理，workflow 结束")
-            return
+            _cleanup_staging(staging)
+            return {
+                "status": "done",
+                "recovered_dirs": len(moved_completed),
+                "kept_dirs": len(leftover),
+                "written": 0,
+                "failed": 0,
+            }
     else:
-        # 步骤1：移动视频（dry_run=True 时只打印计划；返回移走的文件列表）
+        # 步骤1：移动视频（返回移走的文件列表）
         moved_paths = step1_move_videos(
-            download_path, output_path, min_size_mb, dry_run=dry_run,
+            download_path, output_path, min_size_mb,
         )
         if not moved_paths:
             logger.error("步骤1失败（无视频可处理），终止工作流")
-            return
-
-        if dry_run:
-            logger.info("DRY-RUN 模式，跳过步骤2/3")
-            return
+            return {"status": "no_videos", "written": 0, "failed": 0}
 
         # 步骤2：只对刚移来的视频去 @ 前缀（精准处理，不扫整个 staging 目录）
-        step2_clean_at_prefix_for_paths(moved_paths)
+        # 改名后必须沿**新路径**继续，否则 step3 会因旧路径不存在而整批跳过。
+        renamed: dict[Path, Path] = {}
+        step2_clean_at_prefix_for_paths(moved_paths, renamed=renamed)
+        moved_paths = [renamed.get(p, p) for p in moved_paths]
 
     # 步骤3：抓元数据，把视频按 <CARID> <title>/ 整理
-    await step3_scrape_from_paths(output_path, moved_paths)
+    exported = await step3_scrape_from_paths(output_path, moved_paths)
 
     logger.info("\n" + "=" * 60)
-    logger.info("工作流完成")
+    logger.info("工作流完成" + ("" if exported else "（没有任何影片导出成功，源文件已保留）"))
     logger.info("=" * 60)
+    return {
+        "status": "done" if exported else "nothing_exported",
+        "candidates": len(moved_paths),
+    }
 
 
 def main():
@@ -561,17 +683,19 @@ def main():
     )
     parser.add_argument(
         "--dry-run", action="store_true",
-        help="完全只读模式：步骤1 只打印计划不实际改文件，跳过步骤2/3",
+        help="完全只读模式：只打印计划（含 staging 恢复 / 冲突情况），不建目录、不移动、不改名、不删除",
     )
     args = parser.parse_args()
 
-    asyncio.run(workflow(
+    summary = asyncio.run(workflow(
         args.download_path,
         args.output_path,
         args.min_size,
         args.dry_run,
     ))
+    # 非零退出码便于脚本判断：没处理到任何影片就是失败，日志里有原因
+    return 0 if summary["status"] in ("done", "dry_run") else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import concurrent.futures
 import json
 import logging
@@ -343,13 +344,30 @@ def save_wanted_json(
     local: List[Dict[str, Any]],
     data_path: Path,
     log: Optional[Callable[[str], None]] = None,
+    *,
+    baseline: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     """原子写：``<data_path>.tmp`` → rename ``data_path``。
 
     - 每部 JavBus 抓完 + 落 folder 后调用一次（崩了 JSON 也有最近状态）
     - ``local`` 中所有 ``release_date`` 已填但缺 ``_bucket`` 的，自动补
     - 失败抛异常让上层捕获（不要静默吞）
+
+    并发保护：``baseline`` 是本次任务**开始时**读到的快照。写盘前会把磁盘上
+    "相对于 baseline 被别人改过"的条目合并回来（用户刚删除 / 刚手动添加的），
+    避免后台刷新用旧快照整表覆盖用户操作；详见 :func:`merge_disk_changes`。
     """
+    with wanted_file_lock(data_path):
+        if baseline is not None:
+            merge_disk_changes(local, baseline, data_path)
+        _write_wanted_json_unlocked(local, data_path, log)
+
+
+def _write_wanted_json_unlocked(
+    local: List[Dict[str, Any]],
+    data_path: Path,
+    log: Optional[Callable[[str], None]] = None,
+) -> None:
     data_path.parent.mkdir(parents=True, exist_ok=True)
     for entry in local:
         if "release_date" in entry and "_bucket" not in entry:
@@ -363,6 +381,108 @@ def save_wanted_json(
     if log:
         log(f"已写入 {data_path.name}（{len(local)} 部）")
 
+
+# --------------------------------------------------------------------------- #
+# 多写入方协调（同一进程内：后台刷新 ↔ 手动添加 / 重抓 / 删除）
+# --------------------------------------------------------------------------- #
+_FILE_LOCKS: Dict[str, threading.RLock] = {}
+_FILE_LOCKS_GUARD = threading.Lock()
+
+
+def wanted_file_lock(data_path: Path) -> threading.RLock:
+    """每个 JSON 路径一把可重入锁；刷新线程与 WantedService 的写操作共用。"""
+    key = os.path.normcase(os.path.abspath(str(data_path)))
+    with _FILE_LOCKS_GUARD:
+        lock = _FILE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _FILE_LOCKS[key] = lock
+        return lock
+
+
+def load_wanted_json(data_path: Path) -> Optional[List[Dict[str, Any]]]:
+    """读 JSON；文件不存在返回 ``[]``，**读不了 / 解析失败返回 None**（调用方必须
+    停止写入，不能把"读错"当成"空表"再去覆盖）。"""
+    data_path = Path(data_path)
+    if not data_path.exists():
+        return []
+    try:
+        with open(data_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return None
+    if not isinstance(raw, list):
+        return None
+    return raw
+
+
+def _by_code(entries: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    return {
+        (e.get("code") or "").strip().upper(): e
+        for e in entries
+        if (e.get("code") or "").strip()
+    }
+
+
+def merge_disk_changes(
+    target: List[Dict[str, Any]],
+    baseline: List[Dict[str, Any]],
+    data_path: Path,
+) -> int:
+    """三方合并：把磁盘上**别人**写的变化合并进 ``target``（就地修改）。
+    - ``baseline``：写入方开始工作时读到的版本
+    - ``target``：写入方打算落盘的版本
+    - ``current``：磁盘上此刻的版本
+    规则（按车牌）：
+     1. 只在磁盘上出现、且（不在 baseline 或 相对 baseline 有改动）→ 追加。
+        其余情况（在 baseline、未被改动、但 target 里没有）视为写入方有意清理，不恢复。
+     2. 磁盘相对 baseline 没变 → 用 target。
+     3. target 相对 baseline 没变 → 用磁盘。
+     4. 双方都改 → 磁盘（用户的显式操作）优先；``deleted`` 标记永远优先。
+    返回合并进来的条目数。
+    """
+    current = load_wanted_json(data_path)
+    if current is None:
+        raise OSError(f"{data_path} 读取 / 解析失败，拒绝用内存数据覆盖")
+    if not current:
+        return 0
+    base_by = _by_code(baseline)
+    cur_by = _by_code(current)
+    merged = 0
+    target_codes = {(e.get("code") or "").strip().upper() for e in target}
+    for code, cur in cur_by.items():
+        if code in target_codes:
+            continue
+        base = base_by.get(code)
+        if base is None or cur != base:
+            target.append(copy.deepcopy(cur))
+            merged += 1
+    for entry in target:
+        code = (entry.get("code") or "").strip().upper()
+        cur = cur_by.get(code)
+        if cur is None:
+            continue
+        base = base_by.get(code)
+        if cur == base:
+            continue
+        # target 没动 → 用磁盘；双方都动 → 磁盘（用户的显式操作）优先。
+        # （deleted 标记是磁盘侧写的，自然随磁盘版本合并进来。）
+        entry.clear()
+        entry.update(copy.deepcopy(cur))
+        merged += 1
+    return merged
+
+
+def commit_wanted_changes(
+    data_path: Path,
+    baseline: List[Dict[str, Any]],
+    target: List[Dict[str, Any]],
+) -> int:
+   """WantedService 写入口：持文件锁合并磁盘变化后原子写。返回合并条数。"""
+   with wanted_file_lock(data_path):
+       merged = merge_disk_changes(target, baseline, data_path)
+       _write_wanted_json_unlocked(target, data_path, None)
+       return merged
 
 # --------------------------------------------------------------------------- #
 # 主编排
@@ -456,15 +576,18 @@ def refresh_wanted(
         # ---- Phase 2: merge ----
         job._set(phase="merge")
         log(f"开始增量合并（远端 {len(remote)} 部 vs 本地）")
-        if data_path.exists():
-            try:
-                with open(data_path, "r", encoding="utf-8") as f:
-                    local: List[Dict[str, Any]] = json.load(f)
-            except (json.JSONDecodeError, OSError) as e:
-                log(f"读本地 JSON 失败，按空列表继续：{e}")
-                local = []
-        else:
-            local = []
+        local = load_wanted_json(data_path)
+        if local is None:
+            # 读错 ≠ 空表：继续往下会把整份历史用远端两页覆盖掉。停在这里，
+            # 原文件原样保留，让用户先修文件（或用备份恢复）。
+            msg = f"本地 wanted JSON 读取 / 解析失败（{data_path}），已停止刷新，原文件未改动"
+            logger.error(msg)
+            log(f"✗ {msg}")
+            job._set(status="done", phase="error", error=msg, finished_at=_now())
+            return
+        # 基线快照：之后每次落盘都用它做三方合并，保证用户在刷新期间的
+        # 删除 / 手动添加不会被整表覆盖（见 merge_disk_changes）。
+        baseline: List[Dict[str, Any]] = copy.deepcopy(local)
 
         result = merge_wanted(remote, local)
         job._set(
@@ -481,7 +604,7 @@ def refresh_wanted(
         # merge 完立刻落盘：新增/更新/missing 标记先写一次，Phase 3 崩了也比
         # 之前「全跑完再写」更接近当前状态
         try:
-            save_wanted_json(local, data_path, log=log)
+            save_wanted_json(local, data_path, log=log, baseline=baseline)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"merge 阶段落盘失败：{e}")
             log(f"⚠ merge 阶段落盘失败：{e}")
@@ -547,6 +670,7 @@ def refresh_wanted(
                                 entry["magnet"] = (info.get("magnet") or "").strip()
                                 entry["_bucket"] = _bucket_for_release_date(entry["release_date"])
                                 entry["_status"] = "ready"
+                                entry.pop("_fail_kind", None)
                                 log(f"    ✓ {code} → {entry['_bucket']}（{entry['release_date'][:10]}，magnet={'✓' if entry['magnet'] else '无'}）")
                                 # 本地库落地
                                 if mw_root:
@@ -572,6 +696,10 @@ def refresh_wanted(
                                 entry["release_date"] = ""
                                 entry["_bucket"] = "unknown"
                                 entry["_status"] = "failed"
+                                # 只有 JavBus 明确 404 才视为"永久不存在"，刷新结束时
+                                # 允许自动清理；其它（无日期的 200 页 / 5xx / 超时）都当
+                                # 暂时性失败，保留条目等下次重试。
+                                entry["_fail_kind"] = "not_found" if status_code == 404 else "transient"
                                 job._set(javbus_failed=job.javbus_failed + 1)
                                 reason = (
                                     f"http={status_code}" if status_code and status_code != 200
@@ -580,6 +708,7 @@ def refresh_wanted(
                                 log(f"    ✗ {code} JavBus 抓取失败（{reason}）")
                         except Exception as e:  # noqa: BLE001
                             entry["_status"] = "failed"
+                            entry["_fail_kind"] = "transient"
                             job._set(javbus_failed=job.javbus_failed + 1)
                             log(f"    ✗ {code} 异常：{e}")
                         finally:
@@ -588,7 +717,7 @@ def refresh_wanted(
                             # 服务崩 / 网络断 → JSON 反映「最近一次成功」状态，
                             # 不会停留在几十部前的 release_date
                             try:
-                                save_wanted_json(local, data_path, log=None)
+                                save_wanted_json(local, data_path, log=None, baseline=baseline)
                             except Exception as save_err:  # noqa: BLE001
                                 logger.warning(f"增量落盘失败 {code}: {save_err}")
                             await asyncio.sleep(1.5)
@@ -614,10 +743,20 @@ def refresh_wanted(
         # 每部循环内已经增量写过一次；这里再写一次兜底（万一循环里 save 全失败）
         job._set(phase="save")
         try:
-            save_wanted_json(local, data_path, log=log)
+            save_wanted_json(local, data_path, log=log, baseline=baseline)
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"最终落盘失败：{e}")
-            log(f"⚠ 最终落盘失败：{e}")
+            # 写盘失败不能报"完成"：否则内存 reload 后看到的是旧数据，
+            # 而用户以为刷新成功。保留 error 让前端红色提示，并给出重试建议。
+            msg = f"最终落盘失败：{e}（本次刷新结果可能未完全保存，请检查磁盘后重新刷新）"
+            logger.error(msg)
+            log(f"✗ {msg}")
+            job._set(status="done", phase="error", error=msg, finished_at=_now())
+            if on_complete:
+                try:
+                    on_complete()
+                except Exception:  # noqa: BLE001
+                    logger.exception("on_complete 回调失败")
+            return
 
         job._set(status="done", phase="done", finished_at=_now())
         log("✅ wanted refresh 完成")
@@ -650,6 +789,8 @@ def cleanup_failed_unknown(local: List[Dict[str, Any]]) -> int:
     - ``_status=pending`` 的（刚加载还没抓完，留着等下次重抓 / 手动重试）
     - ``missing_in_remote=true`` 的（远端已下架但本地保留的历史条目）
     - ``_status=ready`` 的（成功抓取过，肯定有数据）
+    - ``_fail_kind != "not_found"`` 的（无日期的 200 页 / 5xx / 超时都是暂时性失败，
+      下次刷新还会重试；只有 JavBus 明确 404 才算"永久不存在"）
 
     调用时机：批量刷新完成后（JavBus 循环跑完，落盘前 in-place 修剪）。
 
@@ -662,6 +803,8 @@ def cleanup_failed_unknown(local: List[Dict[str, Any]]) -> int:
         if (
             m.get("_status") == "failed"
             and (m.get("_bucket") or "unknown") == "unknown"
+            and not m.get("missing_in_remote")
+            and m.get("_fail_kind") == "not_found"
         ):
             removed_codes.append((m.get("code") or "?").strip() or "?")
         else:

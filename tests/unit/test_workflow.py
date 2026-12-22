@@ -562,8 +562,13 @@ def test_step3_builds_car_list_and_calls_exporter():
         output.mkdir()
         staging = output / _STAGING_DIR
         staging.mkdir()
-        # 让 _staging 里先放一个无关文件 →验证兜底逻辑会清掉
+        # 让 _staging 里先放一个无关文件 → 兜底清理**不认识**的文件一律保留
         (staging / "leftover.txt").write_bytes(b"x")
+        # 可识别的临时产物（<CARID>.png / <CARID>_sample_NNN.jpg）→ 兜底清理会删
+        (staging / "ABF-340.png").write_bytes(b"x")
+        (staging / "ABF-340_sample_001.jpg").write_bytes(b"x")
+        # 空的月份桶框架 → 兜底清理会 rmdir
+        (staging / "2026-08").mkdir()
 
         # step1/2 处理后落在 _staging 顶层的视频
         v1 = staging / "ABF-340-C.mp4"
@@ -609,12 +614,14 @@ def test_step3_builds_car_list_and_calls_exporter():
         assert "OLD-001" not in car_codes
         # 第三个文件（random.mp4）被跳过
         assert len(cars) == 2
-        # _staging 兜底清理：leftover.txt（非视频）被删；视频文件保留 → staging 还在
-        assert not (staging / "leftover.txt").exists(), "leftover.txt 应被删"
+        # _staging 兜底清理：临时产物被删；不认识的文件 + 视频保留 → staging 还在
+        assert (staging / "leftover.txt").exists(), "不认识的文件不能删（只删可识别的临时产物）"
+        assert not (staging / "ABF-340.png").exists(), "临时封面应被删"
+        assert not (staging / "ABF-340_sample_001.jpg").exists(), "临时样图应被删"
         # 视频文件 v1/v2 仍在（保留用户数据 / 未被识别的 v3 也保留为视频）
         assert v1.exists()
         assert v2.exists()
-        # 顶层月份桶子目录被删
+        # 空的月份桶子目录被删（rmdir）
         assert not (staging / "2026-08").exists()
         # staging 整体还在（因为有视频文件）
         assert staging.exists()
@@ -829,6 +836,95 @@ def test_step3_handles_lowercase_filename():
 # --------------------------------------------------------------------------- #
 # main
 # --------------------------------------------------------------------------- #
+# 安全回归（docs/architecture-ux-review.md P0-1 / P1）：
+#   预演零副作用 / 改名后沿新路径继续 / 兜底清理绝不递归删非空目录
+# --------------------------------------------------------------------------- #
+def _snapshot_tree(root: Path) -> dict:
+    return {
+        str(p.relative_to(root)): (p.read_bytes() if p.is_file() else None)
+        for p in root.rglob("*")
+    }
+
+
+def test_workflow_dry_run_is_read_only_with_staging_residue():
+    """dry-run + staging 里有「完整影片目录 + 目标冲突 + 顶层视频」→ 不改任何文件、不抓取。"""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        download = root / "dl"
+        download.mkdir()
+        (download / "ABF-340.mp4").write_bytes(b"src")
+        output = root / "out"
+        staging = output / _STAGING_DIR
+        movie = staging / "2026-08" / "ABF-340 film"
+        movie.mkdir(parents=True)
+        (movie / "ABF-340.mp4").write_bytes(b"video")
+        (staging / "unknown.mp4").write_bytes(b"u")
+        (output / "2026-08" / movie.name).mkdir(parents=True)  # 目标已存在 → 恢复冲突
+        before = _snapshot_tree(root)
+
+        with patch("javlibraryscrapy.cli.workflow.MovieExporter") as M:
+            summary = asyncio.run(workflow(download, output, min_size_mb=1, dry_run=True))
+            M.assert_not_called()
+
+        assert summary["status"] == "dry_run"
+        assert summary["staging_conflicts"] == 1
+        assert _snapshot_tree(root) == before, "dry-run 不得改动任何文件 / 目录"
+        print("✅ test_workflow_dry_run_is_read_only_with_staging_residue")
+
+
+def test_workflow_cleanup_never_removes_non_empty_bucket():
+    """恢复冲突的影片目录（含正片）留在 staging 月份桶里，step3 兜底清理必须保留它。"""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        download = root / "dl"
+        download.mkdir()
+        output = root / "out"
+        staging = output / _STAGING_DIR
+        movie = staging / "2026-08" / "ABF-340 film"
+        movie.mkdir(parents=True)
+        (movie / "ABF-340.mp4").write_bytes(b"video")
+        (staging / "unknown.mp4").write_bytes(b"u")
+        (output / "2026-08" / movie.name).mkdir(parents=True)  # 冲突：目标已存在
+
+        with patch("javlibraryscrapy.cli.workflow.MovieExporter") as M:
+            M.return_value.export_movies = AsyncMock(return_value={
+                "total": 0, "written": 0, "failed": 0, "skipped": 0, "magnets_collected": 0,
+            })
+            asyncio.run(workflow(download, output, min_size_mb=1))
+
+        assert (movie / "ABF-340.mp4").exists(), "冲突目录里的正片不能被兜底清理删掉"
+        assert (staging / "unknown.mp4").exists(), "未识别的顶层视频必须保留"
+        print("✅ test_workflow_cleanup_never_removes_non_empty_bucket")
+
+
+def test_step2_rename_updates_paths_for_step3():
+    """改名后 step3 必须拿到新路径（历史 bug：旧路径已不存在 → 整批被跳过）。"""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        output = root / "out"
+        staging = output / _STAGING_DIR
+        staging.mkdir(parents=True)
+        old = staging / "site@ABF-340.mp4"
+        old.write_bytes(b"x")
+
+        renamed: dict = {}
+        step2_clean_at_prefix_for_paths([old], renamed=renamed)
+        new_path = renamed[old]
+        assert new_path == staging / "ABF-340.mp4"
+        assert new_path.exists() and not old.exists()
+
+        with patch("javlibraryscrapy.cli.workflow.MovieExporter") as M:
+            M.return_value.export_movies = AsyncMock(return_value={
+                "total": 1, "written": 1, "failed": 0, "skipped": 0, "magnets_collected": 0,
+            })
+            asyncio.run(step3_scrape_from_paths(output, [renamed.get(old, old)]))
+        cars = M.return_value.export_movies.call_args.args[0]
+        assert [c[0] for c in cars] == ["ABF-340"], "改名后的文件必须被识别并交给 exporter"
+        assert cars[0][1] == str(new_path)
+        print("✅ test_step2_rename_updates_paths_for_step3")
+
+
+# --------------------------------------------------------------------------- #
 if __name__ == "__main__":
     test_find_video_files_recursive_includes_nested()
     test_find_video_files_filters_by_size()
@@ -858,6 +954,9 @@ if __name__ == "__main__":
     test_step3_handles_lowercase_filename()
     test_collect_staging_videos_empty_when_no_staging()
     test_collect_staging_videos_returns_only_top_level_videos()
+    test_workflow_dry_run_is_read_only_with_staging_residue()
+    test_workflow_cleanup_never_removes_non_empty_bucket()
+    test_step2_rename_updates_paths_for_step3()
     test_workflow_resume_from_existing_staging()
     test_workflow_no_staging_runs_step1_and_step2()
     print("\n🎉 ALL TESTS PASSED")

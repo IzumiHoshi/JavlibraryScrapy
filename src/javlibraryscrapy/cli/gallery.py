@@ -52,10 +52,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         )
     p.add_argument(
         "--data",
-        default=_default_data,
+        default=None,
         help=(
-            "影片数据文件（JSON 或 CSV，默认 "
-            f"{_default_data}；MOSTWANTED_INDEX/MOSTWANTED_LIBRARY_ROOT 设了则改为那里）"
+            "影片数据文件（JSON 或 CSV）。不传时按 .env 解析：MOSTWANTED_INDEX > "
+            f"MOSTWANTED_LIBRARY_ROOT/javlibrary_movies.json > {_default_data}。"
+            "显式传入后 /api/movies 与 /api/wanted 都读写这一个文件"
         ),
     )
     p.add_argument(
@@ -145,7 +146,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.magnets_index:
         settings.magnets_index = Path(args.magnets_index).resolve()
 
-    data_path = Path(args.data).resolve()
+    # 不传 --data → 交给 create_app 按 .env 解析（与 WantedService 同一套优先级）
+    data_path = Path(args.data).resolve() if args.data else None
     output_dir = Path(args.output_dir).resolve()
 
     app = create_app(
@@ -166,6 +168,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         else f"http://{args.host}:{args.port}"
     )
     logger.info(f"影片画廊已启动：{local_url}")
+    logger.info(f"候选数据文件：{state.data_path}")
     if args.host == "0.0.0.0":
         logger.info(f"局域网访问地址：{display_url}")
     logger.info(

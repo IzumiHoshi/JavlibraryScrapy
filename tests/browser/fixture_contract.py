@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from tests.browser.fixtures import (
-    CARD_COUNT, NEW_CODES, ORIGIN, STATIC, GalleryMock, list_payload, months, seed_fixture,
+    CARD_COUNT, NEW_CODES, ORIGIN, STATIC, GalleryMock, list_payload, months, scrape_job, seed_fixture,
 )
 
 
@@ -109,6 +109,55 @@ class FixtureContract(unittest.TestCase):
         poll = self.request("/api/library/backfill-status")
         self.assertEqual(poll.fulfill.call_args.kwargs["json"]["status"], "done")
         self.assertTrue(poll.fulfill.call_args.kwargs["json"]["job"]["cancelled"])
+
+    def test_wanted_task_and_organize_routes(self):
+        """/api/wanted.nas_status、/api/scrape、/api/job/*、organize 的 fixture 契约。"""
+        self.assertEqual(self.mock.nas_status, "not_configured")
+        route = self.request("/api/wanted")
+        self.assertEqual(route.fulfill.call_args.kwargs["json"]["nas_status"], "not_configured")
+        self.mock.nas_status = "unavailable"
+        route = self.request("/api/wanted")
+        self.assertEqual(route.fulfill.call_args.kwargs["json"]["nas_status"], "unavailable")
+        # 未显式配置的任务 / 整理端点一律拒绝（fail-closed）
+        rejects = 0
+        for path, method in (("/api/scrape", "POST"), ("/api/job/x/save", "POST"),
+                             ("/api/wanted/DEMO-001/organize", "POST")):
+            self.request(path, method, {"codes": ["DEMO-001"]}).abort.assert_called_once_with("blockedbyclient")
+            rejects += 1
+        # no_work 响应没有 job_id
+        self.mock.scrape_response = {"outcome": "no_work", "error": "全部本地已存在", "skipped": ["DEMO-001"]}
+        route = self.request("/api/scrape", "POST", {"codes": ["DEMO-001"]})
+        self.assertNotIn("job_id", route.fulfill.call_args.kwargs["json"])
+        self.assertEqual(route.fulfill.call_args.kwargs["json"]["outcome"], "no_work")
+        # 任务快照按顺序弹出，最后一个重复
+        self.mock.job_snapshots = [
+            scrape_job("f1", "running", items=[{"code": "DEMO-001", "status": "pending"}]),
+            scrape_job("f1", "saving", items=[{"code": "DEMO-001", "status": "ok"}]),
+        ]
+        statuses = [self.request("/api/job/f1").fulfill.call_args.kwargs["json"]["status"] for _ in range(3)]
+        self.assertEqual(statuses, ["running", "saving", "saving"])
+        self.assertEqual(self.mock.count("GET", "/api/job/f1"), 3)
+        self.mock.save_response = {"ok": True, "job": scrape_job("f1", "done", items=[])}
+        route = self.request("/api/job/f1/save", "POST")
+        self.assertTrue(route.fulfill.call_args.kwargs["json"]["ok"])
+        self.assertEqual(route.fulfill.call_args.kwargs["json"]["job"]["save_failed"], False)
+        # organize：?dry_run=true 走 dry，否则 apply
+        self.mock.organize = {"dry": {"ok": True, "plan": ["a"], "dry_run": True},
+                              "apply": {"ok": True, "videos_moved": 1}}
+        route = self.request("/api/wanted/DEMO-001/organize?dry_run=true", "POST")
+        self.assertTrue(route.fulfill.call_args.kwargs["json"]["dry_run"])
+        route = self.request("/api/wanted/DEMO-001/organize", "POST")
+        self.assertEqual(route.fulfill.call_args.kwargs["json"]["videos_moved"], 1)
+        self.assertEqual(self.mock.organize_calls, ["dry", "real"])
+        # 刷新状态连续失败：500 + detail（消耗次数），用完恢复 200
+        self.mock.refresh_failures = 1
+        route = self.request("/api/wanted/refresh-status")
+        self.assertEqual(route.fulfill.call_args.kwargs["status"], 500)
+        self.assertEqual(route.fulfill.call_args.kwargs["json"]["detail"], "fixture: 刷新状态服务不可用")
+        route = self.request("/api/wanted/refresh-status")
+        self.assertNotIn("status", route.fulfill.call_args.kwargs)
+        self.assertEqual(route.fulfill.call_args.kwargs["json"]["status"], "idle")
+        self.assertEqual(len(self.mock.unexpected), rejects)
 
 
 if __name__ == "__main__":

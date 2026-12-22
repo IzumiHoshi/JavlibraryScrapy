@@ -271,6 +271,16 @@ class GalleryState:
         try:
             logger.info(f"开始后台扫描 {self.library_root} …")
             movies, stats = scan_library(self.library_root, progress=self.scan_state)
+            # 扫描有错误（根目录不可读 / 子目录遍历失败 / 用户取消）→ 这份结果
+            # 可能不完整，不能用它替换掉现有的好索引；只在没有旧索引时才落盘。
+            if stats.errors:
+                detail = f"扫描出现 {len(stats.errors)} 个错误，第一个：{stats.errors[0]}"
+                if len(self.library_index) > 0 or self.library_index_path.exists():
+                    logger.error(f"{detail}；已保留原索引，不落盘")
+                    self.scan_state.error = f"{detail}；已保留原索引"
+                    return
+                logger.warning(f"{detail}；没有旧索引，仍落盘本次（可能不完整的）结果")
+                self.scan_state.error = f"{detail}；当前索引可能不完整"
             canonical_root = Path(normalize_path_for_compare(str(self.library_root)))
             save_index(movies, stats, self.library_index_path, canonical_root)
             data = load_index(self.library_index_path)
@@ -328,23 +338,36 @@ class GalleryState:
             return False
         try:
             target = path.resolve()
-            target_str = str(target)
             for root in (self.library_root, getattr(self, "mostwanted_library_root", None)):
                 if not root:
                     continue
-                if target_str.startswith(str(root.resolve())):
+                # is_relative_to 按路径段比较，避免 "Z:\\JAV2" 通过 "Z:\\JAV" 的字符串前缀检查
+                if target.is_relative_to(root.resolve()):
                     return True
             return False
         except OSError:
             return False
 
     # ---- 任务 ---------------------------------------------------------- #
-    def start_job(self, codes: List[str], run_target) -> ScrapeJob:
-        """``run_target`` 通常是 ``start_scrape_job``（注入以避免循环依赖）。"""
+    def start_job(
+        self,
+        codes: List[str],
+        run_target,
+        *,
+        skipped: Optional[List[str]] = None,
+        extra_cached: Optional[List[Dict[str, Any]]] = None,
+    ) -> ScrapeJob:
+        """``run_target`` 通常是 ``start_scrape_job``（注入以避免循环依赖）。
+
+        ``skipped`` / ``extra_cached`` 是批次计划的一部分，必须在后台线程启动
+        **之前**挂到 job 上：快任务可能在调用方还没来得及赋值时就跑完并写盘。
+        """
         with self._lock:
-            if self.job is not None and self.job.status == "running":
+            if self.job is not None and self.job.status in ("running", "saving"):
                 raise RuntimeError("已有抓取任务正在运行，请等待完成")
             job = ScrapeJob(_gen_job_id(), codes)
+            job.skipped = list(skipped or [])
+            job.extra_cached = [dict(r) for r in (extra_cached or [])]
             self.job = job
         run_target(job)
         return job

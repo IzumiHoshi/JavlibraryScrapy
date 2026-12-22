@@ -268,6 +268,24 @@ def scan_library(
     stats = ScanStats()
     start = time.time()
 
+    # 根目录必须可读：共享盘掉线 / 映射盘符失效时 os.walk 只会静默返回空结果，
+    # 上层若据此落盘就会把好端端的索引替换成空库（见 docs/architecture-ux-review.md）。
+    try:
+        with os.scandir(root) as it:
+            next(it, None)
+    except OSError as e:
+        stats.errors.append(f"扫描根目录不可读 {root}: {e}")
+        stats.duration_seconds = time.time() - start
+        if progress:
+            progress.is_running = False
+            progress.error = stats.errors[0]
+        logger.error(stats.errors[0])
+        return {}, stats
+
+    def _walk_error(err: OSError) -> None:
+        # 单个子目录读不了：记录并继续扫其余目录；由上层决定是否发布这份不完整结果
+        stats.errors.append(f"遍历失败 {getattr(err, 'filename', '') or root}: {err}")
+
     # Phase 1: 收集所有"含视频的目录"
     movie_dirs: List[Path] = []
     seen_dirs = 0
@@ -281,7 +299,7 @@ def scan_library(
     #   - 含 NFO + cover → 影片目录（organize 完还没搬视频的状态）
     #   - 含 cover + sample_*.jpg → 历史 wanted 整理目录
     try:
-        for dirpath, dirnames, filenames in os.walk(root):
+        for dirpath, dirnames, filenames in os.walk(root, onerror=_walk_error):
             if cancel_event and cancel_event.is_set():
                 break
             seen_dirs += 1
@@ -478,9 +496,17 @@ class LibraryIndex:
 
     def find_match(self, target_code: str) -> Optional[MovieEntry]:
         """
-        双向前缀匹配（Q3 决策）：target 与 local 任一是另一方前缀即命中。
+        同片匹配（Q3 决策的收紧版）：
 
-        优先精确匹配；其次按"更长的前缀"（更具体）优先。
+        1. 精确匹配（大小写不敏感）
+        2. 忽略分隔符后相等：``IPX688`` ↔ ``IPX-688``
+        3. 同一基础车牌的不同版本：``ABC-123`` ↔ ``ABC-123-C`` / ``ABC-123-CH``
+           （基础车牌 = ``字母数字-数字`` 前缀，见 ``_BASE_CODE_RE``）
+
+        不再把 ``ABC-123`` 和 ``ABC-1234`` 这种"纯数字前缀"当成同一部——它们是
+        不同影片，误判会让列表显示"已整理"并在抓取时被跳过。
+
+        多个命中时优先更具体（更长）的条目。
         """
         if not target_code:
             return None
@@ -492,12 +518,41 @@ class LibraryIndex:
 
         best: Optional[MovieEntry] = None
         best_len = -1
+        t_norm = _norm_code(t)
         for local_code, entry in self._movies.items():
-            if t.startswith(local_code) or local_code.startswith(t):
+            if _same_movie_code(t, t_norm, local_code):
                 if len(local_code) > best_len:
                     best = entry
                     best_len = len(local_code)
         return best
+
+    def find_video_match(self, target_code: str) -> Optional[MovieEntry]:
+        """同 :meth:`find_match`，但要求命中目录里**有正片**。
+
+        「本地已有 / 已整理 / 抓取时跳过」都应该用这个：仅有海报 + NFO 的目录
+        只是元数据（整理中途或手工放的素材），不代表用户拥有影片。
+        """
+        m = self.find_match(target_code)
+        return m if (m is not None and m.has_video) else None
+
+
+_CODE_SEPARATORS = str.maketrans({"-": None, "_": None, " ": None})
+_BASE_CODE_RE = re.compile(r"^([A-Z0-9]+(?:-[A-Z]+)?-\d+)")
+
+
+def _norm_code(code: str) -> str:
+    """去掉车牌里的分隔符，用于"只差一个连字符"的宽松相等。"""
+    return code.translate(_CODE_SEPARATORS)
+
+
+def _same_movie_code(target: str, target_norm: str, local_code: str) -> bool:
+    if _norm_code(local_code) == target_norm:
+        return True
+    # 同一基础车牌的不同版本后缀：ABC-123-C / ABC-123-CH / ABC-123_uncensored
+    # 都属于 ABC-123；而 ABC-123 与 ABC-1234 的基础车牌不同 → 不是同一部
+    t_base = _BASE_CODE_RE.match(target)
+    l_base = _BASE_CODE_RE.match(local_code)
+    return bool(t_base and l_base and t_base.group(1) == l_base.group(1))
 
 
 # ---- CLI ----
