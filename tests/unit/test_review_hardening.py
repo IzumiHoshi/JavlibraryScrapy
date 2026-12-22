@@ -4,7 +4,8 @@
 - LibraryIndex.find_match 只把"版本后缀"当同片，ABC-123 与 ABC-1234 不再互相命中
 - scan_library 根目录不可读 / 遍历出错时上报 errors；GalleryState 扫描出错不替换旧索引
 - WantedService.delete_one 的物理删除边界（未配根目录 / 多目录歧义 / 含视频 → 只标记）
-- 后台刷新与手动写入的三方合并：用户的删除标记、新增条目不会被整表覆盖
+- 后台刷新与手动写入的三方合并：用户的删除标记、新增条目不会被整表覆盖；
+  反方向（后台刷新改写过的条目）也不会把用户刚提交的删除冲掉
 - cleanup_failed_unknown 只清理 JavBus 明确 404 的死条目
 - POST /api/scrape 全部本地已存在 → outcome=no_work（无 job_id）
 - 磁力任务 saving 状态 + 写盘失败后 retry_save_job 不联网补写
@@ -41,6 +42,7 @@ from javlibraryscrapy.server.services.wanted import WantedService  # noqa: E402
 from javlibraryscrapy.server.services.wanted_refresh import (  # noqa: E402
     cleanup_failed_unknown,
     merge_disk_changes,
+    save_wanted_json,
 )
 
 
@@ -243,6 +245,100 @@ def test_service_commit_refuses_to_overwrite_corrupt_file():
     print("✅ test_service_commit_refuses_to_overwrite_corrupt_file")
 
 
+def _wanted_service(data: Path) -> WantedService:
+    return WantedService(data_path=data, javlibrary_proxy=None, javbus_proxy=None)
+
+
+def test_user_delete_survives_concurrent_refresh_write():
+    """R02：刷新中删除 A，刷新结束及重启后 A 仍已删除。
+
+    上面那条用例测的是「刷新线程提交」的方向；这里测反方向——后台刷新已经把
+    AAA-001 的新详情落盘、但还没走到 on_complete（服务内存仍是旧快照）时，用户
+    删除 AAA-001。合并若对用户操作也「磁盘优先」，删除标记会被刷新版本冲掉，
+    而接口照样回报 record_marked=True。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        data = Path(td) / "wanted.json"
+        disk0 = [
+            {"code": "AAA-001", "title": "old", "magnet": "", "release_date": "2026-01-01",
+             "_status": "ready"},
+            {"code": "BBB-002", "title": "b", "release_date": "2026-02-02", "_status": "ready"},
+        ]
+        data.write_text(json.dumps(disk0), encoding="utf-8")
+        svc = _wanted_service(data)
+
+        # 后台刷新线程：基线是它开工时读到的原始磁盘内容；改写了 AAA / BBB 并落盘
+        save_wanted_json(
+            [dict(disk0[0], title="new", magnet="magnet:?xt=urn:btih:AAA"),
+             dict(disk0[1], title="b2")],
+            data, None, baseline=disk0,
+        )
+
+        result = svc.delete_one("AAA-001")
+        assert result["record_marked"] is True
+        by = {e["code"]: e for e in json.loads(data.read_text(encoding="utf-8"))}
+        assert by["AAA-001"]["_status"] == "deleted", "刷新期间提交的删除必须落盘"
+        assert by["AAA-001"]["title"] == "new" and by["AAA-001"]["magnet"], \
+            "刷新拿到的元数据保留，只叠加用户改过的字段"
+        assert by["BBB-002"]["title"] == "b2", "本次没碰的条目沿用磁盘上的刷新结果"
+        assert svc.get("AAA-001")["_status"] == "deleted", "内存快照与磁盘一致"
+        assert result["movie"]["_status"] == "deleted"
+    print("✅ test_user_delete_survives_concurrent_refresh_write")
+
+
+def test_user_first_write_survives_when_file_lacks_bucket():
+    """reload() 只在内存里补 ``_bucket``：磁盘条目缺这个字段时，内存基线与磁盘
+    不逐字相等，不能因此把用户的第一次写入当成"磁盘被别人改过"而丢弃。"""
+    with tempfile.TemporaryDirectory() as td:
+        data = Path(td) / "wanted.json"
+        data.write_text(json.dumps([
+            {"code": "AAA-001", "title": "t", "release_date": "2026-01-01",
+             "_status": "ready"},
+        ]), encoding="utf-8")
+        svc = _wanted_service(data)
+        result = svc.delete_one("AAA-001")
+        assert result["record_marked"] is True
+        saved = json.loads(data.read_text(encoding="utf-8"))[0]
+        assert saved["_status"] == "deleted", "第一次操作就要生效，不能要用户删两次"
+        assert saved["_bucket"] == "2026-01"
+        assert svc.get("AAA-001")["_status"] == "deleted"
+    print("✅ test_user_first_write_survives_when_file_lacks_bucket")
+
+
+def test_merge_disk_changes_writer_wins_overlays_changed_fields():
+    with tempfile.TemporaryDirectory() as td:
+        data = Path(td) / "wanted.json"
+        base = [
+            {"code": "AAA-001", "title": "old", "magnet": "m1", "note": "x", "_status": "ready"},
+            {"code": "BBB-002", "title": "b", "_status": "ready"},
+        ]
+        # 磁盘：别的写入方刷新了 AAA 的 title / magnet 和 BBB 的 title
+        disk = [
+            {"code": "AAA-001", "title": "new", "magnet": "m2", "note": "x", "_status": "ready"},
+            {"code": "BBB-002", "title": "b-refreshed", "_status": "ready"},
+        ]
+        # 写入方（用户操作）：改 AAA 的 title、删 note、标 deleted；BBB 没碰
+        target = [
+            {"code": "AAA-001", "title": "mine", "magnet": "m1", "_status": "deleted"},
+            {"code": "BBB-002", "title": "b", "_status": "ready"},
+        ]
+        data.write_text(json.dumps(disk), encoding="utf-8")
+        merged = merge_disk_changes(target, base, data, writer_wins=True)
+        a, b = target
+        assert a["title"] == "mine", "写入方改过的字段用写入方的值"
+        assert a["magnet"] == "m2", "写入方没碰的字段用磁盘上的最新值"
+        assert "note" not in a, "写入方删掉的字段保持删除"
+        assert a["_status"] == "deleted"
+        assert b["title"] == "b-refreshed", "写入方没动的条目用磁盘版本"
+        assert merged == 2
+
+        # 默认（后台刷新）方向不变：双方都改 → 磁盘优先
+        target = [dict(base[0], title="from-refresh", _status="ready"), dict(base[1])]
+        merge_disk_changes(target, base, data)
+        assert target[0]["title"] == "new" and target[1]["title"] == "b-refreshed"
+    print("✅ test_merge_disk_changes_writer_wins_overlays_changed_fields")
+
+
 # --------------------------------------------------------------------------- #
 # 5. 死条目清理口径
 # --------------------------------------------------------------------------- #
@@ -388,6 +484,9 @@ if __name__ == "__main__":
     test_delete_one_refuses_ambiguous_or_video_folders()
     test_merge_disk_changes_keeps_user_deletion_and_new_entries()
     test_service_commit_refuses_to_overwrite_corrupt_file()
+    test_user_delete_survives_concurrent_refresh_write()
+    test_user_first_write_survives_when_file_lacks_bucket()
+    test_merge_disk_changes_writer_wins_overlays_changed_fields()
     test_cleanup_failed_unknown_only_not_found()
     test_scrape_all_local_returns_no_work()
     test_job_save_failure_then_retry_save_without_network()
