@@ -443,7 +443,7 @@ class GalleryRegression(unittest.TestCase):
             self.assertEqual(mock.count("POST", "/api/wanted/refresh"), 2)
 
     def test_wanted_organize_preview_confirm(self):
-        """点徽章先预演 → 确认框（聚焦取消）→ Esc 取消不执行 → 确认后只发一次真实请求。"""
+        """点徽章先预演 → 确认框（聚焦取消）→ Esc 取消不执行 → 确认后先复核（计划一致）→ 只发一次真实请求。"""
         with self.session(1280) as (page, mock):
             mock.nas_codes = {"configured": True, "downloading": [], "completed": ["DEMO-001"]}
             # 样例与后端契约共用：数字由 tests/unit 对照真实 organize_movie() 校验
@@ -485,11 +485,118 @@ class GalleryRegression(unittest.TestCase):
                 confirm.click()
             self.assertEqual(applied.value.request.method, "POST")
             expect(dialog).not_to_be_visible()
-            self.assertEqual(mock.organize_calls, ["dry", "dry", "real"])
+            # 预览 → Esc 取消 → 再预览 → 确认后复核（第 3 次 dry_run，计划一致）→ 真实请求
+            self.assertEqual(mock.organize_calls, ["dry", "dry", "dry", "real"])
             expect(page.locator("#toast")).to_contain_text("DEMO-001 整理完成")
             expect(page.locator('.card[data-code="DEMO-001"] .nas-badge.organized')).to_have_text("📁 已整理")
             expect(page.locator('.card[data-code="DEMO-001"] .nas-badge.clickable')).to_have_count(0)
             expect(page.locator(".card[data-code='DEMO-001'] input")).to_be_focused()
+
+    def test_wanted_organize_recheck_requires_new_confirm(self):
+        """确认后先重新预演：计划和用户看到的不一致就不执行，展示最新计划并要求重新确认。"""
+        with self.session(1280) as (page, mock):
+            mock.nas_codes = {"configured": True, "downloading": [], "completed": ["DEMO-001"]}
+            dest = r"Z:\lib\2025-01\DEMO-001 Fixture 00 标题"
+            payloads = organize_payloads(dest)
+            seen = payloads["dry"]
+            # 复核时的最新计划：正片已被别的任务搬走
+            latest = {**seen, "videos_moved": 0, "warning": "正片已被其它任务搬走",
+                      "plan": ["[wait] 下载项里没有合格正片，不会搬任何视频"]}
+            mock.organize = payloads
+            mock.organize_dry_queue = [seen, latest, latest]
+            self.open_page(page, "wanted")
+            badge = page.locator('.nas-badge.clickable[data-code="DEMO-001"]')
+            badge.click()
+            dialog = page.get_by_role("dialog", name="预览整理 · DEMO-001")
+            expect(dialog).to_be_visible()
+            expect(dialog).to_contain_text("预计移动 1 个正片到 2025-01/DEMO-001 Fixture 00 标题")
+            page.locator("#organize-ok").click()
+            # 复核发现计划变了：不执行，展示最新计划与提示，等用户重新确认
+            expect(dialog).to_contain_text("计划有变化，已按最新情况更新，请重新确认")
+            expect(dialog).to_contain_text("预计移动 0 个正片到")
+            expect(dialog).to_contain_text("正片已被其它任务搬走")
+            expect(page.locator("#organize-ok")).to_be_enabled()
+            self.assertEqual(mock.organize_calls, ["dry", "dry"], "计划有变化时不能执行")
+            self.assertEqual(mock.count("POST", "/api/wanted/DEMO-001/organize"), 2)
+            expect(badge).to_be_disabled()
+            # 重新确认 → 再复核一次（与展示的一致）→ 才发真实请求
+            page.locator("#organize-ok").click()
+            expect(dialog).not_to_be_visible()
+            self.assertEqual(mock.organize_calls, ["dry", "dry", "dry", "real"])
+            self.assertEqual(mock.organize_dry_queue, [])
+
+    def test_wanted_delete_confirm_default_marks_only(self):
+        """删除候选改为确认框：默认只标记（请求不带 remove_assets），勾选后才清素材；
+        取消 / Esc 不发请求；不能删素材时显示原因、没有勾选项。"""
+        with self.session(1280) as (page, mock):
+            folder = r"Z:\mw\DEMO-001 Fixture 00 标题"
+            preview = {"code": "DEMO-001", "title": "Fixture 00 标题", "record_exists": True,
+                       "already_deleted": False, "folder": folder, "file_count": 7,
+                       "can_remove_assets": True, "reason": None}
+            entry = next(m for m in mock.wanted if m["code"] == "DEMO-001")
+            marked = {"code": "DEMO-001", "ok": False, "record_marked": True,
+                      "folder_deleted": False, "assets_removed": False,
+                      "remove_assets_requested": False, "error": None,
+                      "deleted_at": "2025-01-16T10:00:00",
+                      "movie": {**entry, "_status": "deleted", "_deleted_at": "2025-01-16T10:00:00"}}
+            mock.delete_preview, mock.delete_result = preview, marked
+            self.open_page(page, "wanted")
+            btn = page.locator('.delete-btn[data-code="DEMO-001"]')
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/api/wanted/DEMO-001/delete-preview"):
+                btn.click()
+            dialog = page.get_by_role("dialog", name="删除候选 · DEMO-001")
+            expect(dialog).to_be_visible()
+            self.in_viewport(page, dialog, vertical=True)
+            expect(dialog).to_contain_text("将把 DEMO-001 Fixture 00 标题 从候选中移出")
+            expect(dialog).to_contain_text("同时删除素材目录")
+            expect(dialog).to_contain_text("7 个文件")
+            expect(page.locator("#delete-remove-assets")).not_to_be_checked()
+            expect(page.locator("#delete-cancel")).to_be_focused()
+            expect(btn).to_be_disabled()
+            # Esc = 取消：不发删除请求，焦点回到删除按钮
+            page.keyboard.press("Escape")
+            expect(dialog).not_to_be_visible()
+            expect(btn).to_be_enabled()
+            expect(btn).to_be_focused()
+            self.assertEqual(mock.delete_calls, [])
+            # 不勾选 → 只标记：请求不带 remove_assets
+            btn.click()
+            expect(dialog).to_be_visible()
+            page.locator("#delete-ok").click()
+            expect(dialog).not_to_be_visible()
+            self.assertEqual(mock.delete_calls, ["mark"], "默认只标记")
+            self.assertEqual(mock.count("GET", "/api/wanted/DEMO-001/delete-preview"), 2)
+            expect(page.locator("#toast")).to_contain_text("DEMO-001 已标记为已删除（文件未动）")
+            card = page.locator(".card[data-code='DEMO-001']")
+            expect(card.locator(".local-badge.warn", has_text="已删除")).to_have_count(1)
+            expect(card.locator(".delete-btn")).to_have_count(0)
+            expect(card.locator("input[type=checkbox]")).to_be_focused()
+            # 勾选「同时删除素材目录」→ 请求带 remove_assets=true
+            entry2 = next(m for m in mock.wanted if m["code"] == "DEMO-002")
+            mock.delete_preview = {**preview, "code": "DEMO-002", "title": "Fixture 01 标题"}
+            mock.delete_result = {**marked, "code": "DEMO-002", "assets_removed": True,
+                                  "folder_deleted": True, "remove_assets_requested": True,
+                                  "folder": "DEMO-002 Fixture 01 标题",
+                                  "movie": {**entry2, "_status": "deleted"}}
+            btn2 = page.locator('.delete-btn[data-code="DEMO-002"]')
+            btn2.click()
+            expect(page.get_by_role("dialog", name="删除候选 · DEMO-002")).to_be_visible()
+            page.locator("#delete-remove-assets").check()
+            page.locator("#delete-ok").click()
+            expect(page.get_by_role("dialog", name="删除候选 · DEMO-002")).not_to_be_visible()
+            self.assertEqual(mock.delete_calls, ["mark", "remove"])
+            # 不能删素材（含视频）：显示原因，没有勾选项
+            mock.delete_preview = {**preview, "code": "DEMO-003", "title": "Fixture 02 标题",
+                                   "can_remove_assets": False,
+                                   "reason": "目录 DEMO-003 内含视频文件，不会删除"}
+            page.locator('.delete-btn[data-code="DEMO-003"]').click()
+            blocked = page.get_by_role("dialog", name="删除候选 · DEMO-003")
+            expect(blocked).to_be_visible()
+            expect(blocked).to_contain_text("内含视频文件，不会删除")
+            expect(page.locator("#delete-remove-assets")).to_have_count(0)
+            page.locator("#delete-cancel").click()
+            expect(blocked).not_to_be_visible()
+            self.assertEqual(mock.delete_calls, ["mark", "remove"])
 
     def test_wanted_selection_scope_clear_page_vs_all(self):
         """「清本页」只清当前页；「清全部 (N)」清跨页集合；全部 > 本页时提示作用范围。"""

@@ -725,12 +725,12 @@ main#grid {
 }
 .dialog-actions button { min-height: 44px; }
 
-/* 整理预览确认框：窄屏铺满宽度、留安全区；正文与 plan 各自限高可滚动。 */
-#organize-confirm {
+/* 确认对话框（整理预览 / 删除候选）：窄屏铺满宽度、留安全区；正文与 plan 各自限高可滚动。 */
+:is(#organize-confirm, #delete-confirm) {
   max-height: calc(100dvh - max(24px, env(safe-area-inset-top)) - max(24px, env(safe-area-inset-bottom)));
 }
 @media (width < 600px) {
-  #organize-confirm {
+  :is(#organize-confirm, #delete-confirm) {
     width: calc(100% - var(--inset-left) - var(--inset-right) - 8px);
     padding: max(14px, env(safe-area-inset-top)) 14px max(14px, env(safe-area-inset-bottom));
   }

@@ -149,6 +149,30 @@ class FixtureContract(unittest.TestCase):
         route = self.request("/api/wanted/DEMO-001/organize", "POST")
         self.assertEqual(route.fulfill.call_args.kwargs["json"]["videos_moved"], 1)
         self.assertEqual(self.mock.organize_calls, ["dry", "real"])
+        # 整理的 dry_run 应答队列：复核场景用。先弹出队列，用完回退到 organize["dry"]
+        self.mock.organize = {"dry": {"dry_run": True, "n": 0}, "apply": {"ok": True}}
+        self.mock.organize_dry_queue = [{"dry_run": True, "n": 1}, {"dry_run": True, "n": 2}]
+        nums = [
+            self.request("/api/wanted/DEMO-001/organize?dry_run=true", "POST")
+            .fulfill.call_args.kwargs["json"]["n"]
+            for _ in range(3)
+        ]
+        self.assertEqual(nums, [1, 2, 0])
+        self.assertEqual(self.mock.organize_dry_queue, [])
+        # 删除端点：未显式配置即拒绝（fail-closed）；计入上面同一个 rejects
+        for path in ("/api/wanted/DEMO-001/delete-preview", "/api/wanted/DEMO-001/delete"):
+            self.request(path, "POST").abort.assert_called_once_with("blockedbyclient")
+            rejects += 1
+        self.mock.delete_preview = {"code": "DEMO-001", "can_remove_assets": True, "file_count": 7}
+        self.mock.delete_result = {"record_marked": True, "assets_removed": False}
+        route = self.request("/api/wanted/DEMO-001/delete-preview")
+        self.assertTrue(route.fulfill.call_args.kwargs["json"]["can_remove_assets"])
+        self.assertEqual(self.request("/api/wanted/DEMO-001/delete", "POST", {}).fulfill.call_args.kwargs["status"], 403,
+                         "不带 confirm=true → 403")
+        self.request("/api/wanted/DEMO-001/delete?confirm=true", "POST", {})
+        self.request("/api/wanted/DEMO-001/delete?confirm=true&remove_assets=true", "POST", {})
+        self.assertEqual(self.mock.delete_calls, ["mark", "remove"], "默认只标记；带了 remove_assets=true 才算清素材")
+        self.assertEqual(len(self.mock.unexpected), rejects)
         # 刷新状态连续失败：500 + detail（消耗次数），用完恢复 200
         self.mock.refresh_failures = 1
         route = self.request("/api/wanted/refresh-status")

@@ -201,6 +201,16 @@
   </div>
 </dialog>
 
+<!-- 删除候选：默认只标记；要清素材目录需显式勾选。由 delete-confirm.js 填充 / 控制焦点 -->
+<dialog id="delete-confirm" aria-labelledby="delete-title">
+  <h2 id="delete-title">删除候选</h2>
+  <div id="delete-body" class="organize-body"></div>
+  <div class="dialog-actions">
+    <button id="delete-cancel" type="button" autofocus>取消</button>
+    <button id="delete-ok" type="button" class="danger">确认删除</button>
+  </div>
+</dialog>
+
 <div id="tooltip" hidden></div>
 <div id="lightbox" hidden role="dialog" aria-label="查看大图"><img id="lightbox-img" alt=""><div class="lb-caption" id="lightbox-cap"></div></div>
 <div id="gallery-lb" hidden role="dialog" aria-label="查看大图与样图">
