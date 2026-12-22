@@ -93,6 +93,10 @@ PLAYWRIGHT_CHROMIUM_EXECUTABLE=/path/to/chromium \
   `mock.scrape_response`、`mock.job_snapshots`（按顺序弹出，最后一个重复）、
   `mock.save_response`、`mock.organize={"dry":…,"apply":…}`、`mock.nas_codes` /
   `mock.zspace_status` / `mock.nas_status` 覆盖、`mock.refresh_failures` 注入连续 5xx。
+- organize 的样例响应集中在 `organize_sample.py`。这里只装 playwright，跑不了真实的
+  `organize_movie()`，所以由 `tests/unit/test_review_hardening.py` 按同一磁盘场景跑真实的
+  预演与执行，断言样例里的 `videos_moved` / `files_copied` 等与后端一致——否则前端断言的
+  「预计移动 1 个正片」会与真实接口脱节。改后端的返回口径时要同步改样例。
 - API 白名单以 method + path 匹配，所有未知 HTTP/外部地址拒绝并使测试失败；
   禁用 service worker，拦截 WebSocket，不使用 route.continue_ / route.fetch。
   NAS 状态始终 configured=false，图片为内嵌无内容占位图。

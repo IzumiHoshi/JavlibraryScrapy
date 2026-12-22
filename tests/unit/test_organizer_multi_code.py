@@ -146,6 +146,10 @@ def test_organize_movie_dry_run_matches_execution(tmp_path, monkeypatch):
     assert not (lib_root / "2026-12" / "ABC-123 标题").exists()
     assert (pack / "ABC-123.mp4").exists()
     assert (pack / "XYZ-456.mp4").exists()
+    # 数字也要对得上执行结果：这里会搬走 1 个正片（只搬最大的那部），
+    # wanted 目录只有 movie.nfo → 复制 1 个资料文件
+    assert result["videos_moved"] == 1
+    assert result["files_copied"] == 1
 
 
 def test_name_matches_requires_complete_code():

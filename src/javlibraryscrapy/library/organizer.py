@@ -1620,11 +1620,13 @@ def organize_movie(
             "wanted_folder": str | None,
             "dest_folder": str | None,
             "month": "2026-08",
-            "files_copied": int,        # dry_run 时 = 预计复制数
+            "files_copied": int,        # dry_run 时 = 预计复制数：目标已存在的不计，
+                                        # 也不含执行时从 cover 派生的 fanart / poster
             "files_skipped": int,
             "files_errored": int,
-            "videos_moved": int,        # dry_run 时 = 预计移动数
-            "videos_skipped": int,
+            "videos_moved": int,        # dry_run 时 = 预计移动数：只搬最大的那部正片，
+                                        # 所以是 0 或 1；目标文件已存在则为 0
+            "videos_skipped": int,      # dry_run 时 = 预计跳过数
             "verified_partials": [{"name", "duration", "checks"}, ...],
             "nas_source": str | None,
             "nas_source_removed": bool, # dry_run 时固定 False
@@ -1746,9 +1748,13 @@ def organize_movie(
         # 多车牌分组的结果（找不到下载项时保持空，供返回体使用）
         other_codes: List[str] = []
         other_videos: List[Path] = []
+        # 预计是否搬走正片（返回体的 videos_moved）；找不到下载项 / 没有合格正片时为 False
+        planned_move = False
         # 列出 wanted 元数据文件将复制哪些（用 set 去重：多个 pattern 会重复命中
-        # 同一个 nfo，必须 dedupe 避免 plan 里出现两次）
+        # 同一个文件，必须 dedupe 避免 plan 里出现两次）。口径与执行路径
+        # _copy_wanted_files 一致：目标已存在的文件不覆盖，也不计入 files_copied。
         planned_files: set[str] = set()
+        planned_copies = 0
         wanted_patterns: List[str] = []
         wanted_patterns.extend(COVER_NAMES)
         wanted_patterns.extend(FANART_NAMES)
@@ -1757,12 +1763,22 @@ def organize_movie(
         # NFO 单独列：只搬 find_nfo() 选中的那一个（与执行路径一致）
         nfo_src = find_nfo(wanted_dir)
         if nfo_src is not None:
-            _add_plan(f"[copy] {nfo_src.name} -> {nfo_dst}")
+            if _safe_exists(nfo_dst):
+                _add_plan(f"[skip] {nfo_dst.name} 已存在，不覆盖")
+            else:
+                planned_copies += 1
+                _add_plan(f"[copy] {nfo_src.name} -> {nfo_dst}")
         for pattern in wanted_patterns:
             for src_file in wanted_dir.glob(pattern):
-                if src_file.is_file() and src_file.name not in planned_files:
-                    planned_files.add(src_file.name)
-                    _add_plan(f"[copy] {src_file.name} -> {dest_dir / src_file.name}")
+                if not src_file.is_file() or src_file.name in planned_files:
+                    continue
+                planned_files.add(src_file.name)
+                dst_file = dest_dir / src_file.name
+                if _safe_exists(dst_file):
+                    _add_plan(f"[skip] {src_file.name} 已存在，不覆盖")
+                else:
+                    planned_copies += 1
+                    _add_plan(f"[copy] {src_file.name} -> {dst_file}")
         # NAS 下载（与执行路径共用 _pick_download_for_code：多候选逐个尝试 + 多车牌分组）
         scan_errors: List[str] = []
         (
@@ -1821,6 +1837,12 @@ def organize_movie(
                 v = videos[0]
                 ext = _real_video_ext(v)
                 dst_name = f"{code_norm} {safe_title}{ext}"
+                # 目标文件已存在 → 执行时 _move_videos 会跳过（绝不覆盖），预计移动数为 0。
+                # 扩展名用 _real_video_ext：.part 源按真实扩展名落位，和执行路径算出
+                # 同一个目标，否则「目标是否已存在」会判错。
+                planned_move = not _safe_exists(
+                    _target_path(code_norm, safe_title, ext, dest_dir)
+                )
                 if is_partial_video_name(v.name):
                     _add_plan(f"[verify] {v.name} 内容已完整（.part 校验通过），按正片搬")
                 _add_plan(f"[move+rename] {v.name} -> {dest_dir / dst_name}")
@@ -1838,9 +1860,7 @@ def organize_movie(
                     # 会让正片留在源目录（目标已存在 -> skipped、copy 失败 ->
                     # errors、copy 成功但 unlink 失败），那时执行路径会看到正片
                     # 还在并保留目录，预览若报 [rmtree] 就是在骗用户。
-                    move_expected = not _target_path(
-                        code_norm, safe_title, v.suffix.lower(), dest_dir
-                    ).exists()
+                    move_expected = planned_move
                     remaining, complete = _videos_remaining(
                         nas_item, exclude=v if move_expected else None
                     )
@@ -1861,20 +1881,22 @@ def organize_movie(
                         )
                     else:
                         _add_plan(f"[rmtree] {nas_item}")
-        planned_move = bool(videos) and not _target_path(
-            code_norm, safe_title, videos[0].suffix.lower(), dest_dir
-        ).exists()
         return {
             "ok": True,
             "code": code_norm,
             "wanted_folder": str(wanted_dir),
             "dest_folder": str(dest_dir),
             "month": month,
-            "files_copied": len(planned_files),
+            "files_copied": planned_copies,
             "files_skipped": 0,
             "files_errored": 0,
-            "videos_moved": 0,  # 仅预览，不算实际
-            "videos_skipped": 0,
+            # 预计数，不是「仅预览所以记 0」：确认框直接展示这两个数字（三.1
+            # 「确认页显示…将搬正片」），回 0 等于每次都告诉用户什么都不搬。
+            "videos_moved": int(planned_move),
+            # 口径同执行路径的成功分支：非首选候选 + 被质量门拒掉的 + 其它车牌的
+            "videos_skipped": (
+                (len(videos) - 1 if videos else 0) + len(rejected) + len(other_videos)
+            ),
             "nas_source": str(nas_item) if nas_item else None,
             "nas_source_removed": False,
             # 多车牌下载包：本车候选被搬走，其它车候选保留
@@ -1889,7 +1911,6 @@ def organize_movie(
             "error": None,
             "verified_partials": verified_partials,
             "dry_run": True,
-            "verified_partials": verified_partials,
             "plan": plan,
         }
 

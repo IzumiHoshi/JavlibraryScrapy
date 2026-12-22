@@ -18,6 +18,7 @@ from playwright.sync_api import Locator, Page, expect, sync_playwright
 from tests.browser.fixtures import (
     CARD_COUNT, NEW_CODES, ORIGIN, ROOT, GalleryMock, scrape_job, seed_fixture,
 )
+from tests.browser.organize_sample import organize_payloads
 
 # Include the adjacent values at the 480 / 600 / 1280 breakpoints.
 WIDTHS = (280, 320, 360, 390, 479, 480, 599, 600, 760, 980, 1280, 1281, 1440)
@@ -445,14 +446,9 @@ class GalleryRegression(unittest.TestCase):
         """点徽章先预演 → 确认框（聚焦取消）→ Esc 取消不执行 → 确认后只发一次真实请求。"""
         with self.session(1280) as (page, mock):
             mock.nas_codes = {"configured": True, "downloading": [], "completed": ["DEMO-001"]}
+            # 样例与后端契约共用：数字由 tests/unit 对照真实 organize_movie() 校验
             dest = r"Z:\lib\2025-01\DEMO-001 Fixture 00 标题"
-            mock.organize = {
-                "dry": {"ok": True, "plan": ["复制 DEMO-001.nfo → " + dest, "移动 DEMO-001.mp4 → " + dest],
-                        "videos_moved": 1, "files_copied": 3, "dest_folder": dest,
-                        "other_codes": ["DEMO-009"], "warning": "下载目录含 1 个未下完的 .part",
-                        "nas_source_removed": False, "dry_run": True},
-                "apply": {"ok": True, "videos_moved": 1, "files_copied": 3, "dest_folder": dest},
-            }
+            mock.organize = organize_payloads(dest)
             self.open_page(page, "wanted")
             badge = page.locator('.nas-badge.clickable[data-code="DEMO-001"]')
             expect(badge).to_have_attribute("aria-label", "预览整理 DEMO-001")

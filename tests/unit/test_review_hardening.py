@@ -10,6 +10,7 @@
 - POST /api/scrape 全部本地已存在 → outcome=no_work（无 job_id）
 - 磁力任务 saving 状态 + 写盘失败后 retry_save_job 不联网补写
 - wanted 数据源的唯一解析优先级
+- 整理预演的数字：预演 = 执行 = 浏览器回归用的样例（确认框展示的「预计移动 N 个正片」）
 """
 from __future__ import annotations
 
@@ -25,6 +26,9 @@ import httpx
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
+if str(ROOT) not in sys.path:
+    # tests.browser.organize_sample：浏览器 mock 与后端契约检查共用的样例
+    sys.path.append(str(ROOT))
 
 from javlibraryscrapy.library import organizer as og  # noqa: E402
 from javlibraryscrapy.library import scanner  # noqa: E402
@@ -45,6 +49,11 @@ from javlibraryscrapy.server.services.wanted_refresh import (  # noqa: E402
     cleanup_failed_unknown,
     merge_disk_changes,
     save_wanted_json,
+)
+from tests.browser.organize_sample import (  # noqa: E402
+    DISPLAY_ONLY_FIELDS,
+    SCENE,
+    organize_payloads,
 )
 
 
@@ -504,6 +513,107 @@ def test_resolve_wanted_data_path_precedence():
     print("✅ test_resolve_wanted_data_path_precedence")
 
 
+# --------------------------------------------------------------------------- #
+# 7. 整理预演的数字（三.1「确认页显示…将搬正片」/ §5「将移动 1 个正片…复制 3 个资料文件」）
+# --------------------------------------------------------------------------- #
+def _organize_scene(tmp: Path, wanted_files, nas_files, dest_files=()):
+    """按浏览器样例的布局搭一个整理场景：wanted 目录 + 下载包 +（可选）已有的目标目录。
+
+    返回 ``(mw_root, lib_root, nas_root, dest_dir)``。
+    """
+    code, title = SCENE["code"], SCENE["title"]
+    mw_root, lib_root, nas_root = tmp / "MostWanted", tmp / "JAV", tmp / "UnScraper"
+    wanted_dir = mw_root / f"{code} {title}"
+    pack = nas_root / "some-pack"
+    dest_dir = lib_root / "2025-01" / f"{code} {title}"
+    wanted_dir.mkdir(parents=True)
+    pack.mkdir(parents=True)
+    (wanted_dir / "movie.nfo").write_text(
+        f"<movie><title>{title}</title><premiered>{SCENE['release_date']}</premiered></movie>",
+        encoding="utf-8",
+    )
+    for name in wanted_files:
+        (wanted_dir / name).write_bytes(b"x")
+    for name in nas_files:
+        (pack / name).write_bytes(b"v" * 16)
+    if dest_files:
+        dest_dir.mkdir(parents=True)
+        for name in dest_files:
+            (dest_dir / name).write_bytes(b"old")
+    return mw_root, lib_root, nas_root, dest_dir
+
+
+def test_organize_preview_counts_match_execution_and_browser_sample():
+    """预演给出的数字必须就是随后执行得到的数字，也要等于浏览器回归用的样例。
+
+    真实预演曾恒返回 ``videos_moved: 0``，而浏览器夹具手写的是 1——两边各测各的，
+    确认框在真实环境里永远显示「预计移动 0 个正片」却没人发现。
+    """
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        mw_root, lib_root, nas_root, dest_dir = _organize_scene(
+            tmp, SCENE["wanted_files"], SCENE["nas_files"])
+        sample = organize_payloads(str(dest_dir))
+
+        with patch.object(og, "_MIN_VIDEO_BYTES", 1), \
+             patch.object(og, "_STABILITY_WINDOW_SEC", 0):
+            preview = og.organize_movie(
+                SCENE["code"], mw_root, lib_root, nas_root, dry_run=True)
+            assert not dest_dir.exists(), "预演不能建目标目录"
+            applied = og.organize_movie(SCENE["code"], mw_root, lib_root, nas_root)
+
+        for phase, real in (("dry", preview), ("apply", applied)):
+            for key, value in sample[phase].items():
+                assert key in real, f"样例用了后端不发的字段：{phase}.{key}"
+                if key not in DISPLAY_ONLY_FIELDS:
+                    assert real[key] == value, (
+                        f"{phase}.{key}：样例 {value!r} ≠ 后端 {real[key]!r}")
+        assert preview["dest_folder"] == applied["dest_folder"] == str(dest_dir)
+        assert (dest_dir / f"{SCENE['code']} {SCENE['title']}.mp4").is_file()
+    print("✅ test_organize_preview_counts_match_execution_and_browser_sample")
+
+
+def test_organize_preview_reports_zero_and_skips_existing_files():
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        with patch.object(og, "_MIN_VIDEO_BYTES", 1), \
+             patch.object(og, "_STABILITY_WINDOW_SEC", 0):
+            # 下载包里只有别的车牌 → 不搬任何视频
+            mw_root, lib_root, nas_root, _ = _organize_scene(
+                tmp / "a", ("poster.jpg",), ("DEMO-009.mp4",))
+            preview = og.organize_movie(
+                SCENE["code"], mw_root, lib_root, nas_root, dry_run=True)
+            assert preview["videos_moved"] == 0
+            assert not lib_root.exists() or not any(lib_root.iterdir()), "预演不能建目录"
+
+            # 下载包里只有未下完的 .part → 同样是 0
+            mw_root, lib_root, nas_root, _ = _organize_scene(
+                tmp / "b", ("poster.jpg",), ("DEMO-001.mp4.part",))
+            preview = og.organize_movie(
+                SCENE["code"], mw_root, lib_root, nas_root, dry_run=True)
+            assert preview["videos_moved"] == 0
+
+            # 根本没有下载项 → 不崩，仍是 0
+            mw_root, lib_root, nas_root, _ = _organize_scene(tmp / "c", ("poster.jpg",), ())
+            preview = og.organize_movie(
+                SCENE["code"], mw_root, lib_root, nas_root, dry_run=True)
+            assert preview["videos_moved"] == 0 and preview["files_copied"] == 2
+
+            # 目标目录是上一轮留下的「只有资料」空壳：正片仍会搬，
+            # 但已有的海报不覆盖、也不计入复制数（口径同 _copy_wanted_files）
+            mw_root, lib_root, nas_root, dest_dir = _organize_scene(
+                tmp / "d", ("poster.jpg", "fanart.jpg"), ("DEMO-001.mp4",),
+                dest_files=("poster.jpg",))
+            preview = og.organize_movie(
+                SCENE["code"], mw_root, lib_root, nas_root, dry_run=True)
+            assert preview["videos_moved"] == 1
+            assert preview["files_copied"] == 2, "只算 movie.nfo + fanart.jpg"
+            assert any(line.startswith("[skip] poster.jpg") for line in preview["plan"])
+            assert (dest_dir / "poster.jpg").read_bytes() == b"old"
+            assert not (dest_dir / "fanart.jpg").exists()
+    print("✅ test_organize_preview_reports_zero_and_skips_existing_files")
+
+
 if __name__ == "__main__":
     test_find_match_separator_rules()
     test_find_video_match_exact_hit_does_not_scan_index()
@@ -520,3 +630,5 @@ if __name__ == "__main__":
     test_scrape_all_local_returns_no_work()
     test_job_save_failure_then_retry_save_without_network()
     test_resolve_wanted_data_path_precedence()
+    test_organize_preview_counts_match_execution_and_browser_sample()
+    test_organize_preview_reports_zero_and_skips_existing_files()
